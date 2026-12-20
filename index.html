@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>우리집 가계부</title>
+  <meta name="description" content="신혼부부가 함께 쓰는 월간 가계부">
+  <meta name="theme-color" content="#5BAE7C">
+  <meta name="color-scheme" content="light">
+  <meta name="format-detection" content="telephone=no">
+
+  <!-- PWA / iOS 홈 화면 -->
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="가계부">
+  <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
+  <link rel="icon" type="image/svg+xml" href="icons/icon.svg">
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+
+  <link rel="stylesheet" href="styles/app.css">
+</head>
+<body>
+  <div id="banner" class="banner" hidden></div>
+  <main id="view" class="view" tabindex="-1"></main>
+
+  <nav class="tabbar" aria-label="주요 메뉴">
+    <button type="button" class="tab" data-tab="dashboard"><span class="tab-icon" aria-hidden="true">📊</span><span>대시보드</span></button>
+    <button type="button" class="tab" data-tab="list"><span class="tab-icon" aria-hidden="true">📋</span><span>내역</span></button>
+    <button type="button" class="tab tab-add" data-action="add" aria-label="거래 추가"><span class="tab-add-circle" aria-hidden="true">＋</span></button>
+    <button type="button" class="tab" data-tab="settings"><span class="tab-icon" aria-hidden="true">⚙️</span><span>설정</span></button>
+  </nav>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <noscript>이 앱을 사용하려면 JavaScript를 켜 주세요.</noscript>
+  <script type="module" src="src/app.js"></script>
+</body>
+</html>
