@@ -22,6 +22,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 body {
   margin: 0;
@@ -83,7 +84,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 /* ---------- 하단 탭바 ---------- */
 .tabbar {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 20;
-  display: grid; grid-template-columns: repeat(4, 1fr);
+  display: grid; grid-template-columns: repeat(5, 1fr);
   max-width: var(--maxw); margin: 0 auto;
   height: calc(var(--tabbar-h) + var(--sab));
   padding: 0 var(--sar) var(--sab) var(--sal);
@@ -93,7 +94,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .tab {
   border: 0; background: transparent; display: flex; flex-direction: column; align-items: center; justify-content: center;
-  gap: 2px; font-size: 11px; color: var(--muted); min-height: 44px; position: relative;
+  gap: 2px; font-size: 11px; color: var(--muted); min-height: 44px; min-width: 0; position: relative; white-space: nowrap; letter-spacing: -0.3px;
 }
 .tab-icon { font-size: 20px; filter: grayscale(1); opacity: 0.6; }
 .tab.active { color: var(--brand-dark); font-weight: 700; }
@@ -364,3 +365,93 @@ input[type="date"].input { display: block; min-width: 0; }
 .help summary { min-height: 44px; display: flex; align-items: center; font-size: 14px; font-weight: 600; color: var(--brand-dark); cursor: pointer; }
 .help-list { padding-left: 20px; font-size: 14px; line-height: 1.55; display: flex; flex-direction: column; gap: 8px; }
 .help-list a { color: var(--brand-dark); }
+
+/* ---------- 불러오기 (B-012) ---------- */
+button, input, select, textarea { font: inherit; color: inherit; }
+.link-btn {
+  display: inline-flex; align-items: center; min-height: 44px; padding: 0 4px; border: 0; background: transparent;
+  color: var(--brand-dark); font-size: 15px; font-weight: 600;
+}
+.sheet-import-link { margin: -4px 0 6px; }
+.paste-area { display: block; min-height: 160px; resize: vertical; line-height: 1.45; font-size: 16px; }
+.paste-hint { margin: 6px 0 10px !important; text-align: right; }
+.help-note { margin: 8px 0 0 !important; }
+.btn-small { min-height: 44px; font-size: 14px; padding: 0 12px; }
+
+.review-topbar { justify-content: flex-start; gap: 4px; }
+.review-topbar .sheet-cancel { flex: none; padding-left: 0; white-space: nowrap; }
+.review-title { font-size: 18px; }
+.review-head {
+  position: sticky; top: 0; z-index: 10; margin: 0 calc(-1 * (var(--sar) + 14px)) 10px calc(-1 * (var(--sal) + 14px));
+  padding: calc(var(--sat) + 6px) calc(var(--sar) + 14px) 6px calc(var(--sal) + 14px);
+  background: rgba(246, 247, 245, 0.97); border-bottom: 1px solid var(--line);
+}
+.review-summary { font-size: 14px; font-weight: 700; margin-bottom: 6px; word-break: keep-all; overflow-wrap: anywhere; }
+.review-bulk { padding-bottom: 2px; }
+.review-cost { margin: 0 0 8px; }
+.review-errors { margin: 0 0 8px; }
+.review-tip { margin: 0 0 10px; }
+.review-list { display: flex; flex-direction: column; gap: 10px; }
+.review-row {
+  background: var(--surface); border-radius: var(--radius); padding: 10px; display: flex; flex-direction: column; gap: 8px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04); border: 1px solid transparent;
+}
+.review-row:not(.unchecked) { border-color: #bfe0cb; }
+.review-row.unchecked { background: #fbfbfa; }
+.review-row.unchecked .review-merchant, .review-row.unchecked .review-amount { color: var(--muted); }
+.review-top { display: flex; align-items: center; gap: 6px; }
+.review-check-wrap { flex: none; width: 44px; height: 46px; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.review-check { width: 24px; height: 24px; margin: 0; accent-color: var(--brand); }
+.review-check:disabled { opacity: 0.35; }
+.review-merchant { flex: 1; min-width: 0; }
+.review-flags { display: flex; flex-wrap: wrap; gap: 4px; padding-left: 4px; }
+.flag { font-weight: 600; }
+.flag-duplicate { background: #fde8c8; color: #7a4b00; }
+.flag-cancel { background: #fbd9d7; color: #8f2420; }
+.flag-transfer, .flag-card_bill { background: #e3ecfa; color: #24508f; }
+.flag-foreign { background: #ece3f8; color: #5b3a8a; }
+.flag-uncertain { background: #fff2b8; color: #6b5200; }
+.review-line { display: flex; gap: 6px; min-width: 0; }
+.review-date { flex: 0 0 46%; min-width: 0; }
+.review-amount-wrap { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; }
+.review-amount { flex: 1; min-width: 0; text-align: right; font-weight: 700; }
+.amount-unit-sm { flex: none; color: var(--muted); font-weight: 600; }
+.input-error { border-color: var(--danger) !important; }
+.review-select { flex: 1; min-width: 0; padding-right: 28px; text-overflow: ellipsis;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%; background-size: 5px 5px; background-repeat: no-repeat; }
+.review-type { flex: 0 0 30%; }
+.review-members .seg-btn { font-size: 15px; }
+.review-cancel { display: flex; }
+.review-cancel .btn { width: 100%; white-space: normal; line-height: 1.3; }
+.review-unparsed { margin-top: 14px; }
+.review-unparsed summary { min-height: 44px; display: flex; align-items: center; font-weight: 600; cursor: pointer; }
+.review-unparsed ul { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.unparsed-line {
+  width: 100%; min-height: 44px; text-align: left; border: 1px dashed #c9d1cc; background: #fff; border-radius: 10px;
+  padding: 8px 10px; font-size: 14px; overflow-wrap: anywhere;
+}
+.review-savebar {
+  position: sticky; bottom: calc(var(--tabbar-h) + var(--sab) + 8px); z-index: 10; margin-top: 14px;
+}
+.review-save { width: 100%; min-height: 52px; box-shadow: 0 4px 14px rgba(63, 141, 95, 0.3); }
+.review-save:disabled { box-shadow: none; }
+
+/* 설정 > AI */
+.ai-field { margin-top: 12px; }
+.ai-models .seg-btn { font-size: 14px; line-height: 1.25; padding: 6px 4px; word-break: keep-all; }
+.ai-models .seg-btn.active { background: var(--brand-dark); border-color: var(--brand-dark); }
+.ai-models { margin-bottom: 10px; }
+.ai-buttons { margin-top: 6px; }
+
+/* 카메라 촬영 등록 (B-033) */
+.sheet-quick { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: -4px 0 8px; flex-wrap: wrap; }
+.sheet-quick .sheet-import-link { margin: 0; }
+.camera-preview { margin-bottom: 12px; display: flex; flex-direction: column; gap: 8px; }
+.camera-img {
+  display: block; width: 100%; max-height: 70vh; max-height: 70dvh; object-fit: contain;
+  background: #111; border-radius: 12px;
+  -webkit-user-select: auto; user-select: auto; -webkit-touch-callout: default; /* 라이브 텍스트 길게 누르기 허용 */
+}
+.camera-steps { margin: 0; }
+.photo-ai-hint { margin: 12px 0 8px !important; }

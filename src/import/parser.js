@@ -1,0 +1,411 @@
+// B-011 규칙 기반 붙여넣기 파서 (순수 함수).
+// parsePaste(text, { today, memberNames }) → { candidates, unparsed }
+//   후보 = { date|null, type, amount|null, merchant, kind: 'toss'|'receipt'|'card_sms'|'other', flags: [], raw }
+//   unparsed = 어떤 프리셋에도 맞지 않은 원문 줄(버리지 않고 검토 화면 하단에 보여 줌)
+// 지원 프리셋(자동 판별, 섞여 있어도 됨): ① 카드 승인 문자 ② 토스 거래내역(라이브 텍스트) ③ 영수증(라이브 텍스트)
+import {
+  cleanText, toAmount, hasForeign, resolveMonthDay, resolveFullDate, isFutureDate, addDays, normalizeMerchant,
+} from './normalize.js';
+
+export const MAX_PASTE = 20000;
+
+// ---------- 공통 ----------
+
+const CARD_CO = '(?:신한|삼성|KB국민|KB|국민|현대|롯데|하나|우리|BC|비씨|NH농협|NH|농협)';
+const SMS_START_RE = new RegExp(`^(?:\\[Web발신\\]\\s*)?\\[?${CARD_CO}(?:카드)?[^가-힣]{0,14}(?:[가-힣A-Za-z]{0,6}[\\]\\s]*)?(?:해외)?(?:승인|취소)`, 'i');
+const WEB_RE = /^\[Web발신\]/i;
+
+/** 카드대금 출금으로 보이는 이름 (토스 목록) */
+const CARD_BILL_RE = new RegExp(`${CARD_CO}?카드(?:\\s*(?:대금|결제|결제대금|자동납부|청구|출금))?$|카드\\s*(?:대금|결제)`, 'i');
+const SAVING_RE = /적금|청약|증권|투자|연금|IRP|ISA|펀드/i;
+const TRANSFER_RE = /내\s*계좌|이체|↔|<->|→|모으기|채우기/;
+
+function flagsFor(c, f) {
+  if (!c.flags.includes(f)) c.flags.push(f);
+}
+
+function candidate(kind, raw) {
+  return { date: null, type: 'expense', amount: null, merchant: '', kind, flags: [], raw };
+}
+
+function cleanMerchant(s) {
+  return String(s ?? '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s·|:,\-]+|[\s·|:,\-]+$/g, '')
+    .slice(0, 100);
+}
+
+// ---------- ① 카드 승인 문자 ----------
+
+const SKIP_AMOUNT_CTX = /(누적|잔여|한도|포인트|잔액|적립|총액|합계)\s*$/;
+
+function parseSms(lines, today) {
+  const raw = lines.join('\n');
+  const c = candidate('card_sms', raw);
+  const text = lines.join(' ').replace(/\[Web발신\]/gi, ' ').replace(/\s+/g, ' ').trim();
+  if (/취소/.test(text)) flagsFor(c, 'cancel');
+
+  // 날짜·시각: MM/DD HH:mm (시각은 선택)
+  const dm = /(\d{1,2})\/(\d{1,2})(?:\s*(\d{1,2}):(\d{2}))?/.exec(text);
+  if (dm) c.date = resolveMonthDay(Number(dm[1]), Number(dm[2]), today);
+
+  // 금액: '원' 이 붙은 숫자 중 누적·잔여한도·포인트 뒤가 아닌 첫 번째
+  const amounts = [];
+  const re = /(\d{1,3}(?:,\d{3})+|\d+)\s*원/g;
+  let m;
+  while ((m = re.exec(text))) {
+    const before = text.slice(Math.max(0, m.index - 8), m.index);
+    if (SKIP_AMOUNT_CTX.test(before)) continue;
+    if (dm && m.index >= dm.index && m.index < dm.index + dm[0].length) continue;
+    amounts.push({ value: toAmount(m[1]), index: m.index });
+  }
+  const foreign = hasForeign(text);
+  if (foreign) {
+    flagsFor(c, 'foreign'); // 원화로 직접 입력해야 저장 가능
+  } else if (amounts.length && amounts[0].value != null) {
+    c.amount = amounts[0].value;
+    // 날짜 앞쪽에 '원' 금액이 2개 이상이면 형식이 애매함
+    const beforeDate = dm ? amounts.filter((a) => a.index < dm.index) : amounts;
+    if (beforeDate.length > 1) flagsFor(c, 'uncertain');
+  }
+
+  // 가맹점: 날짜·시각 뒤 ~ 누적/잔여한도 앞
+  let merchant = '';
+  if (dm) {
+    merchant = text.slice(dm.index + dm[0].length)
+      .replace(/\s*(총?누적|잔여\s*한도|잔여|사용\s*가능|한도|포인트|잔액)\s*[\d,]*\s*원?.*$/, '');
+    // 날짜 뒤에 금액이 오는 형식(체크카드 등): 금액·일시불·할부 표기는 가맹점에서 뺀다
+    merchant = merchant
+      .replace(/(\d{1,3}(?:,\d{3})+|\d+)\s*원(\s*\([^)]*\))?/g, ' ')
+      .replace(/\(?\s*(일시불|\d+\s*개월)\s*\)?/g, ' ');
+  }
+  c.merchant = cleanMerchant(merchant);
+
+  if (c.amount == null && !foreign) flagsFor(c, 'uncertain');
+  if (!c.date || !c.merchant) flagsFor(c, 'uncertain');
+  return c;
+}
+
+// ---------- ② 토스 거래내역 ----------
+
+const WD = '(?:\\(?[월화수목금토일](?:요일)?\\)?)';
+const TOSS_DATE_RE = new RegExp(`^(?:(\\d{4})년\\s*)?(\\d{1,2})월\\s*(\\d{1,2})일\\s*${WD}?$`);
+const TOSS_DATE_DOT_RE = new RegExp(`^(\\d{1,2})\\.(\\d{1,2})\\.?\\s*${WD}?$`);
+const SIGNED_RE = /^([+-])\s*(\d{1,3}(?:,\d{3})+|\d+)\s*원$/;
+const UNSIGNED_RE = /^(\d{1,3}(?:,\d{3})+|\d+)\s*원$/;
+const BALANCE_LABEL_RE = /^(잔액|남은\s*금액)\s*[:：]?\s*(\d{1,3}(?:,\d{3})+|\d+)\s*원$/;
+const FOREIGN_AMT_RE = /^[+-]?\s*(?:\$|USD|US\$)\s*[\d.,]+$|^[+-]?\s*[\d.,]+\s*(?:USD|달러)$/i;
+const TIME_RE = /^\d{1,2}:\d{2}(?:\s|$|·|\|)/;
+const TOSS_NOISE_RE = /^(체크카드|신용카드|자동이체|입금|출금|이체|결제|전체|입출금|거래내역|필터|검색|더보기|이번\s*달|지난\s*달|\d{1,2}월|[▾▼∨⌄>›]+)$/;
+
+function tossDate(line, today) {
+  if (line === '오늘') return today;
+  if (line === '어제') return addDays(today, -1);
+  let m = TOSS_DATE_RE.exec(line);
+  if (m) return m[1] ? resolveFullDate(m[1], Number(m[2]), Number(m[3])) : resolveMonthDay(Number(m[2]), Number(m[3]), today);
+  m = TOSS_DATE_DOT_RE.exec(line);
+  if (m) return resolveMonthDay(Number(m[1]), Number(m[2]), today);
+  return null;
+}
+
+function isTossDateLine(line) {
+  return line === '오늘' || line === '어제' || TOSS_DATE_RE.test(line) || TOSS_DATE_DOT_RE.test(line);
+}
+
+/** 토스 한 행의 라벨·구분 (AI 결과의 토스 행에도 같은 규칙을 쓴다) */
+export function tossLabel(c, memberNames) {
+  const name = c.merchant;
+  const norm = normalizeMerchant(name);
+  const out = c.type === 'expense';
+  if (TRANSFER_RE.test(name) || memberNames.some((n) => { const k = normalizeMerchant(n); return k.length >= 2 && norm.includes(k); })) {
+    flagsFor(c, 'transfer');
+  } else if (out && CARD_BILL_RE.test(name)) {
+    flagsFor(c, 'card_bill');
+  }
+  if (out && SAVING_RE.test(name)) c.type = 'saving';
+}
+
+/**
+ * 날짜 헤더 아래 블록: "이름 줄 + 금액 줄(±원) + (선택) 잔액 줄".
+ * 라이브 텍스트가 이름 열과 금액 열을 따로 내보내도(이름들 뒤에 금액이 몰림) 순서대로 짝지은다.
+ * 부호 없는 금액 줄은 잔액으로 보고 금액으로 쓰지 않는다.
+ */
+function parseTossBlock(date, lines, memberNames, unparsed) {
+  const out = [];
+  const names = [];
+  const amounts = [];
+  let trailing = 0; // 마지막 금액 줄 뒤에 남은 이름 줄 수 (화면 아래에서 잘린 행)
+  for (const line of lines) {
+    if (TIME_RE.test(line) || TOSS_NOISE_RE.test(line) || BALANCE_LABEL_RE.test(line)) continue;
+    const s = SIGNED_RE.exec(line);
+    if (s) { amounts.push({ sign: s[1], value: toAmount(s[2]), line }); trailing = 0; continue; }
+    if (FOREIGN_AMT_RE.test(line)) { amounts.push({ sign: line.trim()[0] === '+' ? '+' : '-', value: null, foreign: true, line }); trailing = 0; continue; }
+    if (UNSIGNED_RE.test(line)) continue; // 잔액
+    names.push(line);
+    trailing += 1;
+  }
+  // 잘린 행(맨 끝 이름만 있음)은 짝 맞추기에서 빼고 인식 못 한 줄로 둔다
+  const mismatch = names.length - trailing !== amounts.length && names.length !== amounts.length;
+  const n = Math.min(names.length, amounts.length);
+  for (let i = 0; i < n; i += 1) {
+    const a = amounts[i];
+    const c = candidate('toss', `${names[i]}\n${a.line}`);
+    c.date = date;
+    c.merchant = cleanMerchant(names[i]);
+    c.type = a.sign === '+' ? 'income' : 'expense';
+    if (a.foreign) flagsFor(c, 'foreign');
+    else c.amount = a.value;
+    tossLabel(c, memberNames);
+    if (mismatch || (c.amount == null && !a.foreign) || !date) flagsFor(c, 'uncertain');
+    out.push(c);
+  }
+  // 금액만 남은 줄: 가맹점 없이 후보로(확인 필요). 이름만 남은 줄(잘린 행): 인식 못 한 줄
+  for (let i = n; i < amounts.length; i += 1) {
+    const a = amounts[i];
+    const c = candidate('toss', a.line);
+    c.date = date;
+    c.type = a.sign === '+' ? 'income' : 'expense';
+    if (a.foreign) flagsFor(c, 'foreign'); else c.amount = a.value;
+    flagsFor(c, 'uncertain');
+    out.push(c);
+  }
+  for (let i = n; i < names.length; i += 1) unparsed.push(names[i]);
+  return out;
+}
+
+function parseToss(lines, today, memberNames, unparsed) {
+  const out = [];
+  let date = null;
+  let block = [];
+  const flush = () => {
+    if (block.length) out.push(...parseTossBlock(date, block, memberNames, unparsed));
+    block = [];
+  };
+  for (const line of lines) {
+    if (isTossDateLine(line)) {
+      flush();
+      date = tossDate(line, today);
+      continue;
+    }
+    block.push(line);
+  }
+  flush();
+  return out;
+}
+
+// ---------- ③ 영수증 ----------
+
+const RECEIPT_HINT_RE = /합계|총액|결제\s*금액|받을\s*금액|공급\s*가액|부가세|부가가치세|사업자|영수증|매출전표|거스름|승인\s*금액/;
+const RECEIPT_EXCLUDE_RE = /부가세|부가가치세|공급\s*가|과세|면세|받은\s*금액|거스름|잔돈|할인|봉사료|포인트/;
+// 최종 결제액을 먼저 본다(할인 뒤 금액). 여러 값이 서로 다르면 '확인 필요'
+const RECEIPT_KEYS = [
+  /받을\s*금액/, /결제\s*금액/, /승인\s*금액/, /합\s*계(?:\s*금액)?/, /총\s*(?:결제\s*)?금?액/, /총\s*합계/,
+];
+const NUM_RE = /(\d{1,3}(?:,\d{3})+|\d+)(?:\s*원)?\s*$/;
+const PURE_NUM_RE = /^(\d{1,3}(?:,\d{3})+|\d+)\s*원?$/;
+const MERCHANT_SKIP_RE = /영수증|매출전표|고객용|가맹점용|카드사용|사업자|대표|TEL|전화|주소|POS|No[.:]|승인|카드|일시불|^\d|^[*\-=]+$/i;
+
+function receiptDate(text, today) {
+  let m = /(20\d{2})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})/.exec(text);
+  if (m) return resolveFullDate(m[1], Number(m[2]), Number(m[3]));
+  m = /(?:^|[^\d])(\d{2})[/.-](\d{1,2})[/.-](\d{1,2})(?:[^\d]|$)/.exec(text);
+  if (m) return resolveFullDate(m[1], Number(m[2]), Number(m[3]));
+  m = /(\d{1,2})월\s*(\d{1,2})일/.exec(text);
+  if (m) return resolveMonthDay(Number(m[1]), Number(m[2]), today);
+  return null;
+}
+
+function receiptMerchant(lines) {
+  for (const line of lines) {
+    const lab = /^(?:상\s*호(?:명)?|가맹점(?:명)?)\s*[:：]?\s*(.+)$/.exec(line);
+    if (lab) return cleanMerchant(lab[1]);
+  }
+  for (const line of lines.slice(0, 6)) {
+    if (MERCHANT_SKIP_RE.test(line)) continue;
+    if ((line.match(/[가-힣A-Za-z]/g) || []).length < 2) continue;
+    if (/\d{1,3}(,\d{3})+/.test(line)) continue;
+    return cleanMerchant(line);
+  }
+  return '';
+}
+
+function parseReceipt(lines, today) {
+  const c = candidate('receipt', lines.join('\n'));
+  const text = lines.join('\n');
+  c.date = receiptDate(text, today);
+  c.merchant = receiptMerchant(lines);
+  if (hasForeign(text)) flagsFor(c, 'foreign');
+
+  const found = []; // { pri, value }
+  lines.forEach((line, i) => {
+    if (RECEIPT_EXCLUDE_RE.test(line)) return;
+    const pri = RECEIPT_KEYS.findIndex((re) => re.test(line));
+    if (pri < 0) return;
+    const after = line.replace(RECEIPT_KEYS[pri], ' ');
+    let num = NUM_RE.exec(after.trim());
+    if (!num && lines[i + 1] && PURE_NUM_RE.test(lines[i + 1])) num = PURE_NUM_RE.exec(lines[i + 1]);
+    const v = num ? toAmount(num[1]) : null;
+    if (v != null) found.push({ pri, value: v });
+  });
+  if (!c.flags.includes('foreign')) {
+    if (found.length) {
+      found.sort((a, b) => a.pri - b.pri);
+      c.amount = found[0].value;
+      if (found.some((f) => f.value !== c.amount)) flagsFor(c, 'uncertain');
+    } else {
+      // 합계 표시를 못 찾음: 가장 큰 금액을 후보로 두고 확인 필요
+      let best = null;
+      for (const line of lines) {
+        if (RECEIPT_EXCLUDE_RE.test(line)) continue;
+        const m = NUM_RE.exec(line);
+        const v = m && /,|원/.test(m[0]) ? toAmount(m[1]) : null;
+        if (v != null && (best == null || v > best)) best = v;
+      }
+      c.amount = best;
+      flagsFor(c, 'uncertain');
+    }
+  }
+  if (!c.date || !c.merchant || (c.amount == null && !c.flags.includes('foreign'))) flagsFor(c, 'uncertain');
+  if (c.date && isFutureDate(c.date, today)) flagsFor(c, 'uncertain');
+  return c;
+}
+
+// ---------- 분할 · 판별 ----------
+
+/** 토스 날짜 헤더 뒤 가까운 곳에 부호 있는 금액 줄이 있어야 토스 블록으로 본다(영수증의 날짜 줄 오인 방지) */
+function looksLikeToss(lines, i) {
+  for (let j = i + 1; j < Math.min(lines.length, i + 14); j += 1) {
+    if (SIGNED_RE.test(lines[j]) || FOREIGN_AMT_RE.test(lines[j])) return true;
+    if (SMS_START_RE.test(lines[j])) return false;
+  }
+  return false;
+}
+
+/**
+ * 텍스트 → 덩어리 [{ kind: 'sms'|'toss'|'other', lines }]
+ * - SMS: '[Web발신]' 또는 "카드사명 … 승인/취소" 줄에서 시작, 다음 시작 줄·빈 줄·토스 헤더 전까지
+ * - 토스: 날짜 헤더에서 시작, 다음 SMS 시작 전까지 (빈 줄은 무시)
+ * - 그 밖: other (빈 줄로 나눔) → 영수증 판별, 아니면 인식 못 한 줄
+ */
+function segment(rawLines) {
+  const chunks = [];
+  let cur = null;
+  const push = () => { if (cur && cur.lines.length) chunks.push(cur); cur = null; };
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i];
+    if (!line) {
+      if (cur && cur.kind === 'sms' && cur.lines.every((l) => WEB_RE.test(l) && l.replace(WEB_RE, '').trim() === '')) continue;
+      if (cur && cur.kind === 'toss') {
+        // 빈 줄 뒤에 토스 행(날짜 헤더나 ±금액)이 이어지면 같은 목록, 아니면 목록 끝
+        let j = i + 1;
+        while (j < rawLines.length && !rawLines[j]) j += 1;
+        if (j < rawLines.length && (isTossDateLine(rawLines[j]) || looksLikeToss(rawLines, j - 1))) continue;
+        push();
+        continue;
+      }
+      if (cur && cur.kind === 'other') { cur.lines.push(''); continue; }
+      push();
+      continue;
+    }
+    const webOnly = WEB_RE.test(line) && line.replace(WEB_RE, '').trim() === '';
+    if (webOnly || SMS_START_RE.test(line)) {
+      // '[Web발신]' 한 줄 뒤의 카드사 줄은 같은 문자
+      const prevWebOnly = cur && cur.kind === 'sms' && cur.lines.length === 1 && WEB_RE.test(cur.lines[0]) && cur.lines[0].replace(WEB_RE, '').trim() === '';
+      if (!prevWebOnly) { push(); cur = { kind: 'sms', lines: [] }; }
+      cur.lines.push(line);
+      continue;
+    }
+    if (isTossDateLine(line) && (cur && cur.kind === 'toss' ? true : looksLikeToss(rawLines, i))) {
+      if (!cur || cur.kind !== 'toss') { push(); cur = { kind: 'toss', lines: [] }; }
+      cur.lines.push(line);
+      continue;
+    }
+    if (!cur) cur = { kind: 'other', lines: [] };
+    cur.lines.push(line);
+  }
+  push();
+  // other 덩어리의 꼬리 빈 줄 제거
+  for (const c of chunks) while (c.lines.length && !c.lines[c.lines.length - 1]) c.lines.pop();
+  return chunks.filter((c) => c.lines.length);
+}
+
+const hasTotal = (lines) => lines.some((l, i) => !RECEIPT_EXCLUDE_RE.test(l) && RECEIPT_KEYS.some((re) => re.test(l))
+  && (NUM_RE.test(l) || PURE_NUM_RE.test(lines[i + 1] || '')));
+const hasDate = (lines) => /(20\d{2})\s*[-./년]\s*\d{1,2}\s*[-./월]\s*\d{1,2}|(?:^|[^\d])\d{2}[/.-]\d{1,2}[/.-]\d{1,2}(?:[^\d]|$)/.test(lines.join('\n'));
+
+/**
+ * 빈 줄로 나뉜 문단들을 영수증 단위로 묶는다. 영수증 안에도 빈 줄이 있을 수 있으므로,
+ * 지금 묶음에 이미 합계가 있고 다음 문단에 자기 합계나 날짜가 있으면 새 영수증으로 본다.
+ */
+function splitReceipts(lines) {
+  const paras = [];
+  let p = [];
+  for (const l of lines) {
+    if (l) p.push(l);
+    else if (p.length) { paras.push(p); p = []; }
+  }
+  if (p.length) paras.push(p);
+  const groups = [];
+  let cur = null;
+  for (const para of paras) {
+    if (cur && hasTotal(cur) && (hasTotal(para) || hasDate(para))) { groups.push(cur); cur = null; }
+    cur = cur ? cur.concat(para) : para.slice();
+  }
+  if (cur) groups.push(cur);
+  return groups;
+}
+
+/** 영수증 덩어리인가: 합계류 표시가 있고 금액 숫자가 있음 */
+function looksLikeReceipt(lines) {
+  const text = lines.join('\n');
+  return RECEIPT_HINT_RE.test(text) && /\d{1,3}(,\d{3})+|\d{3,}/.test(text);
+}
+
+/**
+ * 붙여넣은 텍스트 → 후보 목록.
+ * opts: { today: 'YYYY-MM-DD'(로컬, 필수), memberNames: [표시 이름…] }
+ */
+export function parsePaste(text, { today, memberNames = [] } = {}) {
+  if (!today) throw new Error('today 필요');
+  const lines = cleanText(text).split('\n').map((l) => l.replace(/\s+/g, ' ').trim());
+  const candidates = [];
+  const unparsed = [];
+  const names = memberNames.map((n) => String(n || '').trim()).filter((n) => n.length >= 2);
+  for (const chunk of segment(lines)) {
+    if (chunk.kind === 'sms') {
+      // '[Web발신]' 뒤에 승인·취소 문자가 아닌 안내 문자가 온 경우 → 인식 못 한 줄
+      if (!chunk.lines.some((l) => SMS_START_RE.test(l))) {
+        unparsed.push(...chunk.lines.filter((l) => l.replace(WEB_RE, '').trim()));
+        continue;
+      }
+      candidates.push(parseSms(chunk.lines, today));
+    } else if (chunk.kind === 'toss') {
+      candidates.push(...parseToss(chunk.lines, today, names, unparsed));
+    } else {
+      for (const group of splitReceipts(chunk.lines)) {
+        if (looksLikeReceipt(group)) candidates.push(parseReceipt(group, today));
+        else unparsed.push(...group);
+      }
+    }
+  }
+  return { candidates, unparsed };
+}
+
+/** 인식 못 한 줄 → 수동 입력 시트에 채울 값 { memo, amount?, date?, type? } */
+export function guessFromLine(line, today) {
+  const s = cleanText(line).trim();
+  const out = { memo: '' };
+  const am = /([+-])?\s*(\d{1,3}(?:,\d{3})+|\d+)\s*원/.exec(s);
+  if (am) {
+    const v = toAmount(am[2]);
+    if (v != null) out.amount = v;
+    if (am[1] === '+') out.type = 'income';
+  }
+  const dm = /(\d{1,2})[/.](\d{1,2})/.exec(s) || /(\d{1,2})월\s*(\d{1,2})일/.exec(s);
+  if (dm) {
+    const d = resolveMonthDay(Number(dm[1]), Number(dm[2]), today);
+    if (d) out.date = d;
+  }
+  out.memo = cleanMerchant(s.replace(/([+-])?\s*(\d{1,3}(?:,\d{3})+|\d+)\s*원/g, ' ').replace(/\d{1,2}[/.]\d{1,2}(\s*\d{1,2}:\d{2})?/g, ' ')).slice(0, 100);
+  return out;
+}

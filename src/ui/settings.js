@@ -3,6 +3,7 @@ import { h } from './dom.js';
 import { MEMBERS, DEVICE_USERS, MEMBER_NAME_MAX, charCount, todayLocal } from '../model.js';
 import { APP_VERSION, SPRINT } from '../version.js';
 import { syncPanel, refreshSyncInfo } from './syncsettings.js';
+import { aiPanel } from './aisettings.js';
 
 export function renderSettings(ctx, root) {
   const { store } = ctx;
@@ -80,6 +81,7 @@ export function renderSettings(ctx, root) {
       nameFields,
     ),
     syncPanel(ctx),
+    aiPanel(ctx),
     h('section', { class: 'panel' },
       h('h2', { class: 'panel-title' }, '백업'),
       h('p', { class: 'muted small' }, store.getConnection()

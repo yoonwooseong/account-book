@@ -5,6 +5,7 @@ import {
   todayLocal, daysAgoLocal, monthOf, isValidDate, formatMonthLabel, formatNumber,
   parseAmountInput, groupDigits, categoryUsage, sortCategories, recentTemplates,
 } from '../model.js';
+import { suggestCategory } from '../import/suggest.js';
 
 let openSheet = null;
 
@@ -23,10 +24,10 @@ export function onEntryClosed(fn) {
 }
 
 /**
- * opts: { tx?: 거래(수정 모드), month?: 거래가 속한 월 }
+ * opts: { tx?: 거래(수정 모드), month?: 거래가 속한 월, prefill?: { memo, amount, date, type } (불러오기의 인식 못 한 줄) }
  * 반드시 사용자 탭 핸들러 안에서 동기적으로 호출해야 iOS 에서 금액 칸 키보드가 뜬다.
  */
-export function openEntry(ctx, { tx = null, month = null } = {}) {
+export function openEntry(ctx, { tx = null, month = null, prefill = null } = {}) {
   closeEntry();
   const { store } = ctx;
   const settings = store.getSettings();
@@ -35,8 +36,9 @@ export function openEntry(ctx, { tx = null, month = null } = {}) {
   const allTx = store.getAllTransactions();
   const since = daysAgoLocal(30);
 
+  const pre = !tx && prefill ? prefill : null;
   const form = {
-    type: tx ? tx.type : 'expense',
+    type: tx ? tx.type : (pre && TYPES.includes(pre.type) ? pre.type : 'expense'),
     category: tx ? tx.category : null,
     member: tx ? tx.member : me,
     fixed: tx ? !!tx.fixed : false,
@@ -48,7 +50,7 @@ export function openEntry(ctx, { tx = null, month = null } = {}) {
   const amountInput = h('input', {
     id: 'amount', class: 'amount-input', type: 'text', inputmode: 'numeric', autocomplete: 'off',
     enterkeyhint: 'done', placeholder: '0', 'aria-describedby': 'amount-error',
-    value: tx ? groupDigits(String(tx.amount)) : '',
+    value: tx ? groupDigits(String(tx.amount)) : (pre && Number.isInteger(pre.amount) ? groupDigits(String(pre.amount)) : ''),
   });
   const amountError = h('p', { id: 'amount-error', class: 'field-error', 'aria-live': 'polite' });
   const typeTabs = h('div', { class: 'type-tabs', role: 'tablist', 'aria-label': '구분' });
@@ -56,14 +58,20 @@ export function openEntry(ctx, { tx = null, month = null } = {}) {
   const catBox = h('div', { class: 'cat-grid', role: 'radiogroup', 'aria-label': '카테고리' });
   const catError = h('p', { class: 'field-error', 'aria-live': 'polite' });
   const memberSeg = h('div', { class: 'segmented', role: 'radiogroup', 'aria-label': '사용자' });
-  const dateInput = h('input', { id: 'date', class: 'input', type: 'date', value: tx ? tx.date : todayLocal(), required: true });
+  const dateInput = h('input', { id: 'date', class: 'input', type: 'date', value: tx ? tx.date : (pre && isValidDate(pre.date) ? pre.date : todayLocal()), required: true });
   const dateError = h('p', { class: 'field-error', 'aria-live': 'polite' });
   const fixedInput = h('input', { id: 'fixed', type: 'checkbox', class: 'switch', checked: form.fixed });
   const fixedLabel = h('label', { for: 'fixed', class: 'switch-label' });
   const memoInput = h('input', {
     id: 'memo', class: 'input', type: 'text', maxlength: String(MEMO_MAX), placeholder: '예: 스타벅스',
-    autocomplete: 'off', enterkeyhint: 'done', value: tx ? tx.memo || '' : '',
+    autocomplete: 'off', enterkeyhint: 'done', value: tx ? tx.memo || '' : (pre ? String(pre.memo || '').slice(0, MEMO_MAX) : ''),
   });
+
+  /** 입력 중인 금액·메모가 있으면 버릴지 확인 (Sprint 3 리뷰 🟢-4). true 면 진행 */
+  function confirmDiscard() {
+    if (!amountInput.value.trim() && !memoInput.value.trim()) return true;
+    return window.confirm('입력 중인 내용이 사라져요. 계속할까요?');
+  }
 
   // ---------- 렌더 조각 ----------
   function renderTypeTabs() {
@@ -222,11 +230,24 @@ export function openEntry(ctx, { tx = null, month = null } = {}) {
       }, { me, originalMonth: editing ? month : null });
     });
     if (!ok || !saved) return;
+    learnFromManual(saved);
     const ym = monthOf(saved.date);
     close();
     const where = ym !== ctx.state.month ? `${formatMonthLabel(ym)}에 ` : '';
     ctx.toast(`${where}${editing ? '수정했어요' : '저장했어요'}`);
     ctx.render();
+  }
+
+  /** B-014: memo 가 있고 추천과 다른 카테고리를 골랐으면 가맹점 규칙으로 학습 (실패해도 거래 저장은 유지) */
+  function learnFromManual(t) {
+    if (!t.memo) return;
+    const sug = suggestCategory(store.getSettings(), t.memo, t.type);
+    if (sug.category === t.category) return;
+    try {
+      store.learnRules([{ merchant: t.memo, type: t.type, category: t.category }], { me });
+    } catch (e) {
+      console.warn('[entry] 카테고리 규칙을 저장하지 못했어요', e && e.name);
+    }
   }
 
   function onDelete() {
@@ -257,6 +278,17 @@ export function openEntry(ctx, { tx = null, month = null } = {}) {
       saveTop,
     ),
     h('div', { class: 'sheet-body' },
+      editing ? null : h('div', { class: 'sheet-quick' },
+        h('button', {
+          type: 'button', class: 'btn btn-small sheet-camera',
+          // 카메라를 먼저 동기 실행(iOS 사용자 제스처 유지). 결과는 불러오기 화면에서 이어진다
+          onclick: () => { if (confirmDiscard()) ctx.openCamera({ capture: true }); },
+        }, '📷 카메라로 찍기'),
+        h('button', {
+          type: 'button', class: 'link-btn sheet-import-link',
+          onclick: () => { if (!confirmDiscard()) return; close(); ctx.goImport(); },
+        }, '여러 건 한 번에 등록 →'),
+      ),
       typeTabs,
       h('div', { class: 'amount-field' },
         h('label', { for: 'amount', class: 'visually-hidden' }, '금액'),

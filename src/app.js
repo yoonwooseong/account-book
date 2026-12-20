@@ -6,6 +6,7 @@ import { clear, toast } from './ui/dom.js';
 import { renderDashboard } from './ui/dashboard.js';
 import { renderList } from './ui/list.js';
 import { renderSettings } from './ui/settings.js';
+import { renderImport, confirmLeaveImport, hasPendingReview, openCamera } from './ui/importview.js';
 import { openEntry, closeEntry, isEntryOpen, onEntryClosed } from './ui/entry.js';
 import { refreshSyncBadges } from './ui/syncstatus.js';
 import { refreshSyncInfo } from './ui/syncsettings.js';
@@ -18,7 +19,7 @@ const state = {
   filters: { type: 'all', member: 'all' },
 };
 
-const VIEWS = { dashboard: renderDashboard, list: renderList, settings: renderSettings };
+const VIEWS = { dashboard: renderDashboard, list: renderList, import: renderImport, settings: renderSettings };
 
 const ctx = {
   state,
@@ -28,10 +29,24 @@ const ctx = {
   render,
   /** 상태 표시 탭 → 설정 > 동기화 */
   openSyncSettings() {
-    setTab('settings');
+    if (!setTab('settings')) return;
     const el = document.getElementById('sync');
     if (el) el.scrollIntoView({ block: 'start' });
   },
+  /** 불러오기 > 설정에서 켜기 → 설정 > AI 사진 인식 */
+  openAiSettings() {
+    if (!setTab('settings')) return;
+    const el = document.getElementById('ai');
+    if (el) el.scrollIntoView({ block: 'start' });
+  },
+  /** 입력 시트의 "여러 건 한 번에 등록 →" */
+  goImport() {
+    setTab('import');
+  },
+  closeEntry: () => closeEntry(),
+  setTab: (tab) => setTab(tab),
+  /** 카메라로 찍기(입력 시트·불러오기 공용). 탭 핸들러 안에서 동기 호출 */
+  openCamera: (opts) => openCamera(ctx, opts),
   setMonth(ym) {
     if (ym === state.month) return;
     state.month = ym;
@@ -60,7 +75,7 @@ let deferredRender = false;
 function renderWhenIdle() {
   if (isEntryOpen()) { deferredRender = true; return; }
   const a = document.activeElement;
-  if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') && document.getElementById('view').contains(a)) {
+  if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT') && document.getElementById('view').contains(a)) {
     deferredRender = true;
     a.addEventListener('blur', () => {
       setTimeout(() => {
@@ -91,13 +106,16 @@ function render() {
   }
 }
 
+/** 탭 전환. 불러오기 검토 중이면 확인 후 떠난다. 반환: 전환했는지 */
 function setTab(tab) {
+  if (state.tab === 'import' && tab !== 'import' && !confirmLeaveImport()) return false;
   closeEntry();
   if (state.tab !== tab) {
     state.tab = tab;
     window.scrollTo(0, 0);
   }
   render();
+  return true;
 }
 
 function bindTabbar() {
@@ -286,6 +304,17 @@ function boot() {
       if (wasCurrent) ctx.setMonth(now);
     }
   });
+
+  // 불러오기: 저장 전 검토 내용이 있으면 페이지를 닫기 전에 확인 (데스크톱 브라우저)
+  window.addEventListener('beforeunload', (e) => {
+    if (!hasPendingReview()) return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
+  // 온라인/오프라인이 바뀌면 사진 올리기 버튼 상태 갱신
+  const onNet = () => { if (state.tab === 'import') renderWhenIdle(); };
+  window.addEventListener('online', onNet);
+  window.addEventListener('offline', onNet);
 
   window.addEventListener('unhandledrejection', (e) => {
     console.error(e.reason);

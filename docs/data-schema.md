@@ -157,7 +157,7 @@ merge(local, remote):
 | `members` | object | `husband`, `wife`, `joint` 키 고정. 값 `{ "name": string(1~10자), "color": "#RRGGBB" }` |
 | `categories` | array | §6.1 |
 | `budget` | object | §6.2 |
-| `rules` | array | 가맹점→카테고리 자동 추천 규칙 (Sprint 3~, 지금은 `[]`) |
+| `rules` | array | 가맹점→카테고리 학습 규칙 (Sprint 3~). 항목 형식은 §6.4 |
 | `recurring` | array | 반복 거래 템플릿 (Sprint 3~, 지금은 `[]`) |
 
 ### 6.1 카테고리
@@ -211,6 +211,34 @@ merge(local, remote):
 ```
 (예시는 일부만. 전체 기본 카테고리는 [prd.md](./prd.md) §6.2 — 앱 최초 실행 시 이 목록으로 settings 생성.)
 
+### 6.4 가맹점 → 카테고리 학습 규칙 `rules[]` (Sprint 3, B-014)
+| 필드 | 타입 | 설명 |
+|------|------|------|
+| `id` | string | `r_<영문소문자·숫자 6자>` |
+| `match` | string | 정규화 가맹점 키워드(괄호 내용·`㈜`·`(주)`·공백·특수문자 제거, 영문 소문자) |
+| `type` | income\|expense\|saving | 이 type 거래에만 적용 |
+| `category` | string | `categories[].id` (그 type 의 카테고리여야 적용) |
+| `updatedAt` | ISO string | 마지막으로 배운(또는 삭제한) 시각. 병합 기준. 없거나 형식이 틀리면 0(가장 오래됨) 취급 |
+| `updatedBy` | husband\|wife | 배운 기기 사용자 |
+| `deleted` | boolean (선택) | 규칙 툼스톤. `true` 면 추천에 쓰지 않고 병합 때 같은 규칙의 옛 항목을 이긴다. 없으면 `false` 취급 (현재 삭제 UI 는 없음, 병합 호환용) |
+
+```json
+{ "id": "r_k3x9qa", "match": "네이버페이", "type": "expense", "category": "shopping", "updatedAt": "2026-12-20T03:00:00.000Z", "updatedBy": "husband" }
+```
+- 매칭: **정규화 가맹점명이 `match` 를 포함**하면 적용. 여러 개가 맞으면 `match` 가 가장 긴 규칙.
+- 추천 우선순위: ① rules ② AI 추천(사진 인식 결과에 있을 때) ③ 기본 사전(코드 상수 `src/import/dictionary.js`, settings 에 넣지 않음) ④ type 별 기타(`expense_etc`/`income_etc`/`saving_etc`).
+- 학습 시점: 불러오기 검토 화면에서 추천과 다른 카테고리로 저장할 때, 수동 입력(＋)에서 memo 가 있고 추천과 다른 카테고리로 저장할 때. 같은 `match`+`type` 이 있으면 `category`·`updatedAt`·`updatedBy` 갱신, 없으면 추가.
+- 최대 **500개**. 넘으면 `updatedAt` 이 오래된 것부터 지운다.
+- 규칙이 바뀌면 settings `updatedAt` 을 갱신 → Sprint 2 settings 동기화로 상대 기기에 전파.
+- **동기화 병합(Sprint 3 리뷰 🟡-1, `mergeRules`)**: settings 의 나머지 필드는 파일 단위 LWW 지만, `rules` 는 어느 쪽을 채택하든 **규칙 키(`match`+`type`) 단위로 합친다.**
+  - 한쪽에만 있는 규칙은 보존. 같은 키는 `updatedAt` 이 더 새로운 항목(툼스톤 포함), 같으면 `updatedBy` 사전순 큰 쪽, 그래도 같으면 JSON 문자열 큰 쪽(두 기기가 같은 결과).
+  - 키를 만들 수 없는 형식 오류 항목은 양쪽 것을 중복 없이 보존. 결과 순서는 원격 순서 + 로컬에만 있는 항목.
+  - 합친 뒤 500개를 넘으면 `updatedAt` 오래된 것부터 삭제.
+  - 합친 `rules` 가 원격과 다르면 settings `updatedAt` 을 현재 시각(원격보다 작으면 원격 값)으로 올리고 push 대상으로 표시. 같으면 push 하지 않는다(수렴).
+  - 첫 연결(force 채택)에도 이 기기의 규칙은 합쳐서 보존.
+- 형식이 틀린 항목(원격·백업에서 온 값)은 추천에 쓰지 않고 그대로 보존한다.
+- 기존 빈 배열 필드의 항목 형식을 정한 것이라 기존 데이터에 영향이 없어 **schemaVersion 1 유지**. `deleted` 는 선택 필드이고 `updatedAt` 누락은 0 으로 읽으므로 0.3.0 데이터도 그대로 호환(마이그레이션 불필요).
+
 ## 7. 기기 전용 상태 (`ab:v1:device`, 동기화 안 함)
 ```json
 {
@@ -220,6 +248,12 @@ merge(local, remote):
     "repo": "<data-repo>",
     "branch": "main",
     "token": "<기기에만 저장>"
+  },
+  "ai": {
+    "enabled": true,
+    "apiKey": "<기기에만 저장 — Claude API 키>",
+    "model": "claude-haiku-5-5",
+    "consentAt": "2026-12-20T03:00:00.000Z"
   },
   "sync": {
     "lastSyncAt": "2026-12-20T03:41:00.000Z",
@@ -237,6 +271,9 @@ merge(local, remote):
 - `sync.lastError`: 마지막 동기화 오류(한국어 문구, 토큰·요청 헤더 없음). 성공하면 `null`.
 - 기기 전용 정보만 바뀌었으므로 `schemaVersion` 은 1 그대로. 이전 버전 device 에 `sync` 가 없거나 필드가 빠져 있으면 빈 값으로 보정한다(마이그레이션 불필요).
 - **연결 해제** 시 `github`, `sync` 를 통째로 지운다(로컬 거래·설정은 유지).
+- `ai` (Sprint 3, B-030 · 선택 기능): `enabled`(boolean, 기본 false), `apiKey`(사용자 본인 Claude API 키, 없으면 필드 없음), `model`(`claude-haiku-5-5` 기본 \| `claude-sonnet-5-5`, 그 밖의 값은 기본값으로 보정), `consentAt`(처음 켤 때 전송 동의 시각 ISO, 없으면 null).
+  - `apiKey` 는 GitHub 토큰과 같은 규칙: device(`SECRET_KEYS`) 에만 있으므로 백업·데이터 리포·격리본·로그·URL·오류 메시지에 들어가지 않는다. `x-api-key` 헤더로 `https://api.anthropic.com` 요청에만 붙는다. 연결 해제(GitHub)와 무관하게 유지되고, "키 삭제" 시 `apiKey` 제거 + `enabled:false`.
+  - device 가 손상되면 §10 규칙대로 키도 버려진다(다시 입력). 기기 전용이라 **schemaVersion 1 유지**.
 - **첫 연결**(또는 다른 리포·브랜치로 변경) 시 `sync` 를 새로 만들고, 이 기기의 모든 월 파일을 dirty 로, 그 달의 모든 거래 id 를 pending 으로 둔다 → 원격과 merge 후 push(덮어쓰기 아님). `sha["settings.json"]` 이 없으면 원격 settings 를 `updatedAt` 과 상관없이 채택한다(원격이 없으면 로컬 settings 를 올림).
 
 ## 8. inbox 항목 (Sprint 4~, 참고)

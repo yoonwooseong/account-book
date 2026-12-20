@@ -6,6 +6,7 @@ import {
   MEMBERS, DEVICE_USERS, MEMBER_NAME_MAX, charCount,
   isValidMonth, monthOf, nowIso, validateTransaction, validateSettings, compareForStorage, mergeTransactions,
 } from './model.js';
+import { upsertRules, mergeRules } from './import/suggest.js';
 
 const PREFIX = 'ab:v1:';
 export const KEY_SETTINGS = `${PREFIX}settings`;
@@ -460,6 +461,120 @@ export function deleteTransaction(id, ym, { me } = {}) {
   emitLocal();
 }
 
+// ---------- 불러오기 일괄 저장 (B-012) · 카테고리 학습 (B-014) ----------
+
+/**
+ * 검토 화면에서 고른 거래를 한 번에 저장한다. 하나라도 검증에 실패하면 아무것도 저장하지 않는다.
+ * items: [{ date, type, amount, category, member, memo, fixed, importKey }]
+ * learn: [{ merchant, type, category }] — 같은 배치로 settings.rules 갱신(updatedAt 갱신 → 동기화로 전파)
+ * 반환 { count, byMonth: { 'YYYY-MM': n }, rulesChanged }
+ */
+export function saveImported(items, learn = [], { me } = {}) {
+  if (!DEVICE_USERS.includes(me)) throw new StoreError('이 기기 사용자를 먼저 선택해 주세요.');
+  if (!Array.isArray(items) || items.length === 0) throw new StoreError('저장할 거래를 선택해 주세요.');
+  const now = nowIso();
+  const files = new Map();
+  const changes = new Map();
+  const byMonth = {};
+  for (const it of items) {
+    const tx = {
+      id: uuid(),
+      date: it.date,
+      type: it.type,
+      amount: it.amount,
+      category: it.category,
+      member: it.member,
+      memo: String(it.memo ?? '').trim().slice(0, 100),
+      fixed: !!it.fixed,
+      source: 'paste',
+      createdAt: now,
+      updatedAt: now,
+      createdBy: me,
+      updatedBy: me,
+      deleted: false,
+      deletedAt: null,
+      importKey: typeof it.importKey === 'string' ? it.importKey : null,
+    };
+    const err = validateTransaction(tx);
+    if (err) throw new StoreError(`${String(it.date)} ${String(it.memo || '')}: ${err}`);
+    const ym = monthOf(tx.date);
+    if (!files.has(ym)) { files.set(ym, getMonthFile(ym)); changes.set(ym, []); }
+    files.get(ym).transactions.push(tx);
+    changes.get(ym).push(tx.id);
+    byMonth[ym] = (byMonth[ym] || 0) + 1;
+  }
+  const entries = [];
+  const dirty = [];
+  for (const [ym, file] of files) {
+    file.month = ym;
+    entries.push([TX_PREFIX + ym, finalizeFile(file)]);
+    dirty.push([txPath(ym), changes.get(ym)]);
+  }
+  const rulesChanged = pushRulesEntry(entries, dirty, learn, me, now);
+  entries.push(dirtyEntry(dirty));
+  writeBatch(entries);
+  emitLocal();
+  return { count: items.length, byMonth, rulesChanged };
+}
+
+function pushRulesEntry(entries, dirty, learn, me, now) {
+  if (!Array.isArray(learn) || learn.length === 0) return false;
+  const s = getSettings();
+  const next = upsertRules(s.rules, learn, { me, now });
+  if (!next) return false;
+  s.rules = next;
+  s.updatedAt = now;
+  entries.push([KEY_SETTINGS, s]);
+  dirty.push([SETTINGS_PATH, [SETTINGS_PENDING_ID]]);
+  return true;
+}
+
+/** 수동 입력에서 memo·카테고리로 규칙 학습. learn = [{ merchant, type, category }]. 반환: 바뀌었는지 */
+export function learnRules(learn, { me } = {}) {
+  if (!DEVICE_USERS.includes(me)) return false;
+  const entries = [];
+  const dirty = [];
+  if (!pushRulesEntry(entries, dirty, learn, me, nowIso())) return false;
+  entries.push(dirtyEntry(dirty));
+  writeBatch(entries);
+  emitLocal();
+  return true;
+}
+
+// ---------- AI 사진 인식 설정 (B-030, device.ai · 기기 전용 비밀값) ----------
+// device 는 SECRET_KEYS 라 API 키도 백업·격리·로그·데이터 리포에 들어가지 않는다.
+
+export const AI_MODELS = ['claude-haiku-5-5', 'claude-sonnet-5-5'];
+
+/** { enabled, apiKey, model, consentAt } — 없거나 이상한 값은 기본값으로 보정 */
+export function getAi() {
+  const a = getDevice().ai;
+  const o = isPlainObject(a) ? a : {};
+  return {
+    enabled: o.enabled === true,
+    apiKey: typeof o.apiKey === 'string' ? o.apiKey : '',
+    model: AI_MODELS.includes(o.model) ? o.model : AI_MODELS[0],
+    consentAt: typeof o.consentAt === 'string' ? o.consentAt : null,
+  };
+}
+
+/** patch: { enabled?, apiKey?, model?, consentAt? }. apiKey: '' 이면 삭제 */
+export function setAi(patch) {
+  const d = getDevice();
+  const cur = getAi();
+  const next = { ...cur, ...patch };
+  if (!AI_MODELS.includes(next.model)) next.model = AI_MODELS[0];
+  if (!next.apiKey) delete next.apiKey;
+  d.ai = next;
+  writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
+  return getAi();
+}
+
+/** 키 삭제 + 끄기 (동의 기록은 남김) */
+export function clearAiKey() {
+  return setAi({ apiKey: '', enabled: false });
+}
+
 // ---------- 백업 (data-schema §9) ----------
 
 export function exportBackup() {
@@ -765,6 +880,8 @@ export function markPushed(path, sha, sentText) {
 
 /**
  * 검증된 원격 settings 적용 (파일 단위 LWW, data-schema §6).
+ * 단, 학습 규칙(rules)은 어느 쪽을 채택하든 규칙 키(match+type) 단위로 병합한다(Sprint 3 리뷰 🟡-1).
+ * 병합 결과가 원격과 다르면 settings 를 push 대상으로 표시한다.
  * force(이 기기의 첫 연결) 이면 updatedAt 과 상관없이 원격 채택 (Sprint 1 리뷰 🟢-1).
  * 반환 { adopted, needsPush }
  */
@@ -775,17 +892,32 @@ export function applyRemoteSettings(remote, sha, { force = false } = {}) {
   const d = getDevice();
   d.sync = normSync(d.sync);
   d.sync.sha[SETTINGS_PATH] = sha;
+  const remoteRules = Array.isArray(remote.rules) ? remote.rules : [];
+  const merged = mergeRules(local ? local.rules : [], remoteRules);
+  const rulesDiffer = JSON.stringify(merged) !== JSON.stringify(remoteRules);
+  const bump = (at) => { const n = nowIso(); return n > at ? n : at; };
   if (force || !local || remoteAt >= localAt) {
-    const same = local && JSON.stringify({ ...local, schemaVersion: SCHEMA_VERSION }) === JSON.stringify({ ...remote, schemaVersion: SCHEMA_VERSION });
+    const next = { ...remote, schemaVersion: SCHEMA_VERSION };
+    if (rulesDiffer) {
+      next.rules = merged;
+      next.updatedAt = bump(remoteAt);
+    }
+    const same = local && JSON.stringify({ ...local, schemaVersion: SCHEMA_VERSION }) === JSON.stringify(next);
     clearDirty(d.sync, SETTINGS_PATH);
+    if (rulesDiffer) addDirty(d.sync, SETTINGS_PATH, [SETTINGS_PENDING_ID]);
     if (same) {
       writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
-      return { adopted: false, needsPush: false };
+      return { adopted: false, needsPush: rulesDiffer };
     }
-    writeBatch([[KEY_SETTINGS, { ...remote, schemaVersion: SCHEMA_VERSION }], [KEY_DEVICE, d]]);
-    return { adopted: true, needsPush: false };
+    writeBatch([[KEY_SETTINGS, next], [KEY_DEVICE, d]]);
+    return { adopted: true, needsPush: rulesDiffer };
   }
   addDirty(d.sync, SETTINGS_PATH, [SETTINGS_PENDING_ID]);
+  const localRules = Array.isArray(local.rules) ? local.rules : [];
+  if (JSON.stringify(merged) !== JSON.stringify(localRules)) {
+    writeBatch([[KEY_SETTINGS, { ...local, rules: merged, updatedAt: bump(localAt) }], [KEY_DEVICE, d]]);
+    return { adopted: true, needsPush: true };
+  }
   writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
   return { adopted: false, needsPush: true };
 }
