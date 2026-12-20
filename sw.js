@@ -14,6 +14,8 @@ const SHELL = [
   './src/version.js',
   './src/model.js',
   './src/store.js',
+  './src/github.js',
+  './src/sync.js',
   './src/categories.js',
   './src/ui/dom.js',
   './src/ui/dashboard.js',
@@ -21,6 +23,8 @@ const SHELL = [
   './src/ui/entry.js',
   './src/ui/settings.js',
   './src/ui/onboarding.js',
+  './src/ui/syncstatus.js',
+  './src/ui/syncsettings.js',
   './icons/icon.svg',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -59,7 +63,7 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return; // 외부 요청(향후 GitHub API)은 건드리지 않음
+  if (url.origin !== self.location.origin) return; // 외부 요청(api.github.com 등)은 가로채거나 캐시하지 않음
 
   // 버전 확인용 요청(?fresh=…)은 캐시를 거치지 않고 네트워크로
   if (url.searchParams.has('fresh')) return;

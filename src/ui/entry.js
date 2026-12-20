@@ -12,6 +12,16 @@ export function closeEntry() {
   if (openSheet) openSheet.close();
 }
 
+export function isEntryOpen() {
+  return !!openSheet;
+}
+
+let closedListener = null;
+/** 시트가 닫힐 때 호출 (동기화로 받은 변경을 시트를 닫은 뒤 반영하기 위함) */
+export function onEntryClosed(fn) {
+  closedListener = fn;
+}
+
 /**
  * opts: { tx?: 거래(수정 모드), month?: 거래가 속한 월 }
  * 반드시 사용자 탭 핸들러 안에서 동기적으로 호출해야 iOS 에서 금액 칸 키보드가 뜬다.
@@ -303,6 +313,7 @@ export function openEntry(ctx, { tx = null, month = null } = {}) {
     sheet.remove();
     document.body.classList.remove('sheet-open');
     if (openSheet && openSheet.el === sheet) openSheet = null;
+    if (closedListener) closedListener();
   }
 
   document.body.append(sheet);

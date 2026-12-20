@@ -4,7 +4,7 @@ import { SCHEMA_VERSION } from './version.js';
 import { createDefaultSettings, DEFAULT_MEMBERS } from './categories.js';
 import {
   MEMBERS, DEVICE_USERS, MEMBER_NAME_MAX, charCount,
-  isValidMonth, monthOf, nowIso, validateTransaction, compareForStorage, mergeTransactions,
+  isValidMonth, monthOf, nowIso, validateTransaction, validateSettings, compareForStorage, mergeTransactions,
 } from './model.js';
 
 const PREFIX = 'ab:v1:';
@@ -50,7 +50,47 @@ function isValidShape(key, val) {
   return isPlainObject(val); // settings, device
 }
 
+// 비밀값(토큰·API 키 등)을 담는 키. 손상돼도 격리·백업·로그 어디에도 원문을 남기지 않는다.
+// Sprint 3 이후 device 에 비밀값이 더 들어가도 이 목록으로 일괄 보호된다.
+const SECRET_KEYS = new Set([KEY_DEVICE]);
+const isSecretKey = (key) => SECRET_KEYS.has(String(key));
+/** 격리 키(ab:v1:corrupt:device:…)가 비밀 키에서 나온 것인지 */
+function isSecretQuarantineKey(qKey) {
+  for (const k of SECRET_KEYS) {
+    if (String(qKey).startsWith(`${CORRUPT_PREFIX}${k.slice(PREFIX.length)}:`)) return true;
+  }
+  return false;
+}
+
+/** 비밀 키가 손상됨: 원문을 버리고 기본값으로 다시 시작한다(연결 정보는 다시 입력하면 됨) */
+let secretReset = false;
+function discardSecret(key) {
+  secretReset = true;
+  try {
+    localStorage.removeItem(key);
+  } catch (_) { /* 지우지 못해도 다음 쓰기에서 덮어씀 */ }
+  console.warn('[store] 기기 설정이 손상되어 초기화했습니다. 동기화 연결을 다시 설정해 주세요.');
+}
+
+/** 로컬 사본이 사라진 경로의 sha 를 지워, 다음 동기화가 원격을 먼저 받아 merge 하게 한다 */
+function forgetSha(key) {
+  let path = null;
+  if (key === KEY_SETTINGS) path = SETTINGS_PATH;
+  else if (key.startsWith(TX_PREFIX)) path = txPath(key.slice(TX_PREFIX.length));
+  if (!path) return;
+  try {
+    const d = getDevice();
+    if (!isPlainObject(d.sync) || !isPlainObject(d.sync.sha) || !(path in d.sync.sha)) return;
+    delete d.sync.sha[path];
+    writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
+  } catch (_) {
+    console.warn('[store] 동기화 상태를 갱신하지 못했습니다');
+  }
+}
+
 function quarantine(key, raw) {
+  if (isSecretKey(key)) { discardSecret(key); return; }
+  forgetSha(key);
   const detectedAt = nowIso();
   const qKey = `${CORRUPT_PREFIX}${key.slice(PREFIX.length)}:${detectedAt}`;
   try {
@@ -96,6 +136,7 @@ export function listCorrupt() {
     for (let i = 0; i < localStorage.length; i += 1) {
       const k = localStorage.key(i);
       if (!k || !k.startsWith(CORRUPT_PREFIX)) continue;
+      if (isSecretQuarantineKey(k)) continue; // 이중 방어: 비밀 키 출처는 절대 내보내지 않음
       const v = rawGet(k);
       let item = null;
       try { item = JSON.parse(v); } catch (_) { item = null; }
@@ -109,7 +150,7 @@ export function listCorrupt() {
     console.warn('[store] 격리 목록 읽기 실패', e && e.name);
   }
   for (const [k, raw] of blocked) out.push({ key: k, source: k, detectedAt: '', raw });
-  return out.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  return out.filter((x) => !isSecretKey(x.source) && !isSecretKey(x.key)).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 }
 
 function isQuotaError(e) {
@@ -159,11 +200,26 @@ function uuid() {
 
 /**
  * 앱 시작 시 1회. settings 가 없으면 기본값 생성.
- * 반환 { created, readOnly, error, corrupt } — corrupt: 격리된 손상 데이터 수
+ * 반환 { created, readOnly, error, corrupt, deviceReset } — corrupt: 격리된 손상 데이터 수,
+ * deviceReset: 기기 설정(비밀값 포함)이 손상돼 기본값으로 초기화됨
  */
+/** 이전 버전이 남긴 비밀 키 격리본을 지운다 */
+function purgeSecretQuarantine() {
+  try {
+    const del = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (k && isSecretQuarantineKey(k)) del.push(k);
+    }
+    for (const k of del) localStorage.removeItem(k);
+  } catch (_) { /* 무시 */ }
+}
+
 export function init() {
   let created = false;
   let error = null;
+  purgeSecretQuarantine();
+  readJson(KEY_DEVICE); // 손상 여부를 먼저 판정(비밀 키는 격리 없이 초기화)
   let settings = readJson(KEY_SETTINGS);
   if (!settings || typeof settings !== 'object') {
     // 기본값은 updatedAt 을 epoch 로 둔다 → 백업/원격의 실제 설정이 LWW 에서 항상 이김
@@ -176,17 +232,46 @@ export function init() {
       cache.set(KEY_SETTINGS, settings); // 저장 실패해도 이번 세션은 메모리로 동작
     }
   }
-  readOnly = false;
-  if (Number(settings.schemaVersion) > SCHEMA_VERSION) readOnly = true;
-  for (const ym of listMonths()) {
-    const f = readJson(TX_PREFIX + ym);
-    if (f && Number(f.schemaVersion) > SCHEMA_VERSION) readOnly = true;
-  }
-  return { created, readOnly, error, corrupt: listCorrupt().length };
+  for (const ym of listMonths()) readJson(TX_PREFIX + ym); // 손상된 달을 시작 시 격리 + sha 제거
+  recheckReadOnly();
+  return { created, readOnly, error, corrupt: listCorrupt().length, deviceReset: secretReset };
 }
 
 export function isReadOnly() {
   return readOnly;
+}
+
+/** 로컬 데이터 기준으로 readOnly 재판단 (시작·다른 탭 변경 시). 반환: readOnly */
+export function recheckReadOnly() {
+  let ro = false;
+  const settings = readJson(KEY_SETTINGS);
+  if (settings && Number(settings.schemaVersion) > SCHEMA_VERSION) ro = true;
+  for (const ym of listMonths()) {
+    const f = readJson(TX_PREFIX + ym);
+    if (f && Number(f.schemaVersion) > SCHEMA_VERSION) ro = true;
+  }
+  readOnly = ro || remoteReadOnly;
+  return readOnly;
+}
+
+let remoteReadOnly = false;
+/** 동기화 중 상위 schemaVersion 원격 파일을 만났을 때 (B-008). 이번 세션 동안 저장 중단 */
+export function markReadOnly() {
+  remoteReadOnly = true;
+  readOnly = true;
+}
+
+// ---------- 로컬 변경 알림 (동기화 디바운스용) ----------
+const localListeners = new Set();
+/** 사용자 조작으로 거래·설정이 저장될 때마다 호출. 반환: 구독 해제 함수 */
+export function onLocalChange(fn) {
+  localListeners.add(fn);
+  return () => localListeners.delete(fn);
+}
+function emitLocal() {
+  for (const fn of localListeners) {
+    try { fn(); } catch (e) { console.warn('[store] 변경 알림 처리 실패', e && e.name); }
+  }
 }
 
 /** 다른 탭에서 저장소가 바뀌었을 때 캐시 비우기 */
@@ -221,7 +306,8 @@ export function updateMemberNames(names) {
     s.members[m].name = v;
   }
   s.updatedAt = nowIso();
-  writeBatch([[KEY_SETTINGS, s]]);
+  writeBatch([[KEY_SETTINGS, s], dirtyEntry([[SETTINGS_PATH, [SETTINGS_PENDING_ID]]])]);
+  emitLocal();
   return s;
 }
 
@@ -316,6 +402,7 @@ export function saveTransaction(input, { me, originalMonth = null } = {}) {
     fixed: !!input.fixed,
   };
   const entries = [];
+  const changes = [];
   let tx;
   let oldFile = null;
 
@@ -330,6 +417,7 @@ export function saveTransaction(input, { me, originalMonth = null } = {}) {
         t.id === old.id ? { ...t, deleted: true, deletedAt: now, updatedAt: now, updatedBy: me } : t
       ));
       entries.push([TX_PREFIX + originalMonth, finalizeFile(oldFile)]);
+      changes.push([txPath(originalMonth), [old.id]]);
     }
   } else {
     tx = {
@@ -353,7 +441,10 @@ export function saveTransaction(input, { me, originalMonth = null } = {}) {
   upsert(target.transactions, tx);
   target.month = ym;
   entries.push([TX_PREFIX + ym, finalizeFile(target)]);
+  changes.push([txPath(ym), [tx.id]]);
+  entries.push(dirtyEntry(changes));
   writeBatch(entries);
+  emitLocal();
   return clone(tx);
 }
 
@@ -365,7 +456,8 @@ export function deleteTransaction(id, ym, { me } = {}) {
   if (!t) throw new StoreError('삭제할 거래를 찾지 못했어요.');
   const now = nowIso();
   Object.assign(t, { deleted: true, deletedAt: now, updatedAt: now, updatedBy: me });
-  writeBatch([[TX_PREFIX + ym, finalizeFile(file)]]);
+  writeBatch([[TX_PREFIX + ym, finalizeFile(file)], dirtyEntry([[txPath(ym), [id]]])]);
+  emitLocal();
 }
 
 // ---------- 백업 (data-schema §9) ----------
@@ -404,9 +496,10 @@ export function parseBackup(obj) {
   if (ver > SCHEMA_VERSION) throw new StoreError('더 새로운 버전 앱에서 만든 백업이에요. 앱을 새로고침(업데이트)한 뒤 다시 시도하세요.');
   if (ver < 1) throw bad('schemaVersion 값');
   if (obj.settings != null) {
-    const s = obj.settings;
-    if (!isPlainObject(s) || !isPlainObject(s.members) || !Array.isArray(s.categories)) throw bad('settings');
-    if (Number(s.schemaVersion) > SCHEMA_VERSION) throw new StoreError('더 새로운 버전 앱에서 만든 백업이에요. 앱을 새로고침(업데이트)한 뒤 다시 시도하세요.');
+    // 원격 settings 와 같은 검증 함수 (Sprint 1 리뷰 🟢-2)
+    const v = validateSettings(obj.settings);
+    if (v && v.code === 'version') throw new StoreError('더 새로운 버전 앱에서 만든 백업이에요. 앱을 새로고침(업데이트)한 뒤 다시 시도하세요.');
+    if (v) throw bad(`settings: ${v.message}`);
   }
   if (!isPlainObject(obj.months)) throw bad('months 없음');
   const months = {};
@@ -435,6 +528,7 @@ export function parseBackup(obj) {
  */
 export function applyBackup(parsed) {
   const entries = [];
+  const changes = [];
   let added = 0;
   let updated = 0;
   for (const [ym, incoming] of Object.entries(parsed.months)) {
@@ -444,6 +538,7 @@ export function applyBackup(parsed) {
       file.transactions = res.transactions;
       file.month = ym;
       entries.push([TX_PREFIX + ym, finalizeFile(file)]);
+      changes.push([txPath(ym), res.changedIds]);
       added += res.added;
       updated += res.updated;
     }
@@ -455,9 +550,242 @@ export function applyBackup(parsed) {
     const localAt = String((local && local.updatedAt) || '');
     if (!local || incomingAt > localAt) {
       entries.push([KEY_SETTINGS, { ...parsed.settings, schemaVersion: SCHEMA_VERSION }]);
+      changes.push([SETTINGS_PATH, [SETTINGS_PENDING_ID]]);
       settingsUpdated = true;
     }
   }
-  if (entries.length) writeBatch(entries);
+  if (entries.length) {
+    entries.push(dirtyEntry(changes));
+    writeBatch(entries);
+    emitLocal();
+  }
   return { added, updated, settingsUpdated };
+}
+
+// ---------- 동기화 상태 (device.github / device.sync, data-schema §7) ----------
+// 원격 경로: settings.json, transactions/YYYY-MM.json (data-schema §1)
+
+export const SETTINGS_PATH = 'settings.json';
+const SETTINGS_PENDING_ID = 'settings';
+export const txPath = (ym) => `transactions/${ym}.json`;
+/** 'transactions/2026-12.json' → '2026-12' (아니면 null) */
+export function monthOfPath(path) {
+  const m = /^transactions\/(\d{4}-\d{2})\.json$/.exec(String(path));
+  return m && isValidMonth(m[1]) ? m[1] : null;
+}
+
+function normSync(sync) {
+  const s = isPlainObject(sync) ? sync : {};
+  return {
+    lastSyncAt: typeof s.lastSyncAt === 'string' ? s.lastSyncAt : null,
+    lastError: typeof s.lastError === 'string' ? s.lastError : null,
+    sha: isPlainObject(s.sha) ? s.sha : {},
+    dirty: Array.isArray(s.dirty) ? s.dirty.filter((p) => typeof p === 'string') : [],
+    pending: isPlainObject(s.pending) ? s.pending : {},
+  };
+}
+
+function addDirty(sync, path, ids) {
+  if (!sync.dirty.includes(path)) sync.dirty.push(path);
+  const cur = Array.isArray(sync.pending[path]) ? sync.pending[path] : [];
+  for (const id of ids) if (!cur.includes(id)) cur.push(id);
+  sync.pending[path] = cur;
+}
+
+function clearDirty(sync, path) {
+  sync.dirty = sync.dirty.filter((p) => p !== path);
+  delete sync.pending[path];
+}
+
+/** device 의 dirty/pending 에 변경을 더한 [KEY_DEVICE, device] 항목 (데이터와 같은 배치로 원자적 저장) */
+function dirtyEntry(changes) {
+  const d = getDevice();
+  const sync = normSync(d.sync);
+  for (const [path, ids] of changes) addDirty(sync, path, ids);
+  d.sync = sync;
+  return [KEY_DEVICE, d];
+}
+
+function writeDevice(mutate) {
+  const d = getDevice();
+  d.sync = normSync(d.sync);
+  mutate(d);
+  writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
+  return d;
+}
+
+/** 연결 정보 { owner, repo, branch, token } — 하나라도 없으면 null */
+export function getConnection() {
+  const g = getDevice().github;
+  if (!isPlainObject(g) || !g.owner || !g.repo || !g.token) return null;
+  return { owner: String(g.owner), repo: String(g.repo), branch: String(g.branch || 'main'), token: String(g.token) };
+}
+
+export function getSyncState() {
+  return clone(normSync(getDevice().sync));
+}
+
+/** 대기 건수 = 마지막 push 이후 바뀐 거래 수 (설정 변경은 1건) */
+export function pendingCount() {
+  const sync = normSync(getDevice().sync);
+  let n = 0;
+  for (const path of sync.dirty) {
+    const ids = sync.pending[path];
+    n += Array.isArray(ids) && ids.length ? ids.length : 0;
+  }
+  return n;
+}
+
+/**
+ * 연결 저장. 다른 리포·브랜치로 바꾸거나 처음 연결하면 동기화 상태를 새로 만들고,
+ * 이 기기의 모든 달을 dirty 로 표시한다(원격과 merge 후 push — 덮어쓰지 않음).
+ */
+export function connect({ owner, repo, branch, token }) {
+  const d = getDevice();
+  const prev = isPlainObject(d.github) ? d.github : null;
+  const same = prev && prev.owner === owner && prev.repo === repo && (prev.branch || 'main') === branch && prev.token;
+  d.github = { owner, repo, branch, token };
+  if (!same) {
+    const sync = normSync(null);
+    for (const ym of listMonths()) {
+      const list = getTransactions(ym, { includeDeleted: true });
+      if (list.length) addDirty(sync, txPath(ym), list.map((t) => t.id));
+    }
+    d.sync = sync;
+  }
+  writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
+}
+
+/** 연결 해제: github·sync(토큰 포함) 삭제. 로컬 거래·설정은 그대로 */
+export function disconnect() {
+  const d = getDevice();
+  delete d.github;
+  delete d.sync;
+  writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
+}
+
+export function setSyncMeta(patch) {
+  writeDevice((d) => {
+    if ('lastSyncAt' in patch) d.sync.lastSyncAt = patch.lastSyncAt;
+    if ('lastError' in patch) d.sync.lastError = patch.lastError;
+  });
+}
+
+/** 원격 저장 형식(2칸 들여쓰기, date·createdAt 오름차순). 파일 단위 알 수 없는 필드도 보존 */
+export function serializeMonthFile(file, ym) {
+  const { schemaVersion, month, transactions, ...rest } = file;
+  const out = {
+    schemaVersion: SCHEMA_VERSION,
+    month: ym,
+    ...rest,
+    transactions: transactions.slice().sort(compareForStorage),
+  };
+  return `${JSON.stringify(out, null, 2)}\n`;
+}
+
+export function serializeMonth(ym) {
+  return serializeMonthFile(getMonthFile(ym), ym);
+}
+
+export function serializeSettings() {
+  const s = readJson(KEY_SETTINGS) || getSettings();
+  return `${JSON.stringify({ ...s, schemaVersion: SCHEMA_VERSION }, null, 2)}\n`;
+}
+
+/** local 목록 중 remote 와 내용이 다른(또는 remote 에 없는) id */
+function diffIds(localList, remoteList) {
+  const rm = new Map(remoteList.map((t) => [t.id, JSON.stringify(t)]));
+  return localList.filter((t) => rm.get(t.id) !== JSON.stringify(t)).map((t) => t.id);
+}
+
+/**
+ * 검증된 원격 월 파일을 로컬과 merge (data-schema §5, 백업 가져오기와 같은 mergeTransactions).
+ * sha 를 기록하고, merge 결과가 원격과 같으면 dirty 해제, 다르면 dirty 로 남긴다.
+ * 반환 { changed: 로컬 화면에 보이는 데이터가 바뀜, needsPush }
+ */
+export function applyRemoteMonth(ym, remoteFile, sha) {
+  const path = txPath(ym);
+  const local = getMonthFile(ym);
+  const res = mergeTransactions(local.transactions, remoteFile.transactions);
+  const merged = { ...remoteFile, ...local, month: ym, transactions: res.transactions };
+  const needsPush = serializeMonthFile(merged, ym) !== serializeMonthFile(remoteFile, ym);
+  const d = getDevice();
+  d.sync = normSync(d.sync);
+  d.sync.sha[path] = sha;
+  if (needsPush) {
+    const ids = diffIds(res.transactions, remoteFile.transactions);
+    clearDirty(d.sync, path);
+    addDirty(d.sync, path, ids);
+  } else {
+    clearDirty(d.sync, path);
+  }
+  const entries = [[KEY_DEVICE, d]];
+  const changed = res.changedIds.length > 0;
+  if (changed) entries.unshift([TX_PREFIX + ym, finalizeFile(merged)]);
+  writeBatch(entries, { allowReadOnly: !changed });
+  return { changed, needsPush };
+}
+
+/** 원격에 파일이 없음(목록에 없음/404): sha 를 지우고 로컬에 내용이 있으면 push 대상으로 */
+export function markRemoteMissing(path) {
+  writeDevice((d) => {
+    delete d.sync.sha[path];
+    if (path === SETTINGS_PATH) {
+      addDirty(d.sync, path, [SETTINGS_PENDING_ID]);
+      return;
+    }
+    const ym = monthOfPath(path);
+    const list = ym ? getTransactions(ym, { includeDeleted: true }) : [];
+    if (list.length) {
+      clearDirty(d.sync, path);
+      addDirty(d.sync, path, list.map((t) => t.id));
+    }
+  });
+}
+
+/**
+ * PUT 성공. sentText 와 지금 로컬 내용이 같으면 dirty·pending 해제.
+ * (전송 중 사용자가 또 고쳤으면 dirty 유지 → 다음 동기화에서 다시 push)
+ */
+export function markPushed(path, sha, sentText) {
+  writeDevice((d) => {
+    d.sync.sha[path] = sha;
+    const ym = monthOfPath(path);
+    const now = path === SETTINGS_PATH ? serializeSettings() : serializeMonth(ym);
+    if (now === sentText) {
+      clearDirty(d.sync, path);
+    } else if (ym) {
+      let sent = [];
+      try { sent = JSON.parse(sentText).transactions || []; } catch (_) { sent = []; }
+      clearDirty(d.sync, path);
+      addDirty(d.sync, path, diffIds(getTransactions(ym, { includeDeleted: true }), sent));
+    }
+  });
+}
+
+/**
+ * 검증된 원격 settings 적용 (파일 단위 LWW, data-schema §6).
+ * force(이 기기의 첫 연결) 이면 updatedAt 과 상관없이 원격 채택 (Sprint 1 리뷰 🟢-1).
+ * 반환 { adopted, needsPush }
+ */
+export function applyRemoteSettings(remote, sha, { force = false } = {}) {
+  const local = readJson(KEY_SETTINGS);
+  const localAt = String((local && local.updatedAt) || '');
+  const remoteAt = String(remote.updatedAt || '');
+  const d = getDevice();
+  d.sync = normSync(d.sync);
+  d.sync.sha[SETTINGS_PATH] = sha;
+  if (force || !local || remoteAt >= localAt) {
+    const same = local && JSON.stringify({ ...local, schemaVersion: SCHEMA_VERSION }) === JSON.stringify({ ...remote, schemaVersion: SCHEMA_VERSION });
+    clearDirty(d.sync, SETTINGS_PATH);
+    if (same) {
+      writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
+      return { adopted: false, needsPush: false };
+    }
+    writeBatch([[KEY_SETTINGS, { ...remote, schemaVersion: SCHEMA_VERSION }], [KEY_DEVICE, d]]);
+    return { adopted: true, needsPush: false };
+  }
+  addDirty(d.sync, SETTINGS_PATH, [SETTINGS_PENDING_ID]);
+  writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
+  return { adopted: false, needsPush: true };
 }

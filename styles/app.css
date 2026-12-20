@@ -324,3 +324,43 @@ input[type="date"].input { display: block; min-width: 0; }
   body { font-size: 15px; }
   .view { padding-top: 24px; }
 }
+
+/* ---------- 동기화 상태 (B-010) ---------- */
+.topbar + .sync-row { margin-top: -8px; }
+.sync-row { display: flex; justify-content: center; margin-bottom: 8px; }
+.sync-badge {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 44px; max-width: 100%;
+  padding: 0 14px; border: 0; border-radius: 999px; background: transparent;
+  font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sync-badge:active { background: var(--line); }
+.sync-text { overflow: hidden; text-overflow: ellipsis; }
+.sync-dot { width: 8px; height: 8px; border-radius: 50%; background: #b9c4bd; flex: none; }
+.sync-ok .sync-dot { background: var(--brand); }
+.sync-busy .sync-dot { background: var(--income); animation: sync-pulse 1s ease-in-out infinite; }
+.sync-warn { color: #8a6200; }
+.sync-warn .sync-dot { background: #e0a500; }
+.sync-error { color: var(--danger); font-weight: 600; }
+.sync-error .sync-dot { background: var(--danger); }
+@keyframes sync-pulse { 50% { opacity: 0.3; } }
+@media (prefers-reduced-motion: reduce) { .sync-busy .sync-dot { animation: none; } }
+
+/* 설정 > 동기화 */
+.sync-field { margin-bottom: 10px; }
+.token-mask { margin: 4px 0 0 !important; word-break: break-all; }
+.sync-result { font-size: 14px; margin: 4px 0 10px; word-break: keep-all; overflow-wrap: anywhere; }
+.sync-result:empty { display: none; }
+.sync-result-ok { color: var(--brand-dark); font-weight: 600; }
+.sync-result-warn { color: #8a6200; font-weight: 600; }
+.sync-result-error { color: var(--danger); font-weight: 600; }
+.btn-row { display: flex; gap: 8px; }
+.btn-row > .btn { flex: 1; min-width: 0; }
+.sync-disconnect { margin-top: 8px; }
+.sync-info { background: #f6f8f7; border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+.sync-info .kv { margin-bottom: 10px; font-size: 14px; }
+.sync-info .kv dd { text-align: right; min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
+.text-danger { color: var(--danger); }
+.help { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 6px; }
+.help summary { min-height: 44px; display: flex; align-items: center; font-size: 14px; font-weight: 600; color: var(--brand-dark); cursor: pointer; }
+.help-list { padding-left: 20px; font-size: 14px; line-height: 1.55; display: flex; flex-direction: column; gap: 8px; }
+.help-list a { color: var(--brand-dark); }

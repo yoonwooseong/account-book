@@ -28,7 +28,7 @@
 | `member` | `"husband"` \| `"wife"` \| `"joint"` | ✅ | 누구의 돈인가 |
 | `memo` | string | | 0~100자. 가맹점명/메모. 없으면 `""` |
 | `fixed` | boolean | ✅ | 고정 성격 여부. 기본값 = 카테고리의 `fixedDefault` |
-| `source` | `"manual"` \| `"csv"` \| `"sms"` \| `"paste"` | ✅ | 입력 경로. 파일 업로드(xlsx 포함)는 `csv` |
+| `source` | `"manual"` \| `"csv"` \| `"sms"` \| `"paste"` | ✅ | 입력 경로. 파일 업로드(xlsx 포함)는 `csv`. 그 밖의 문자열(1~32자)도 거부하지 않고 보존한다(이후 버전 호환) |
 | `createdAt` | string | ✅ | ISO 8601 UTC, 밀리초 포함 (`2026-12-20T03:12:45.120Z`) |
 | `updatedAt` | string | ✅ | 동일 형식. 생성 시 = createdAt. **모든 수정·삭제 시 갱신** (merge 기준) |
 | `createdBy` | `"husband"` \| `"wife"` | ✅ | 입력한 기기의 사용자(`device.me`). member 와 다를 수 있음 (아내가 공동 지출 입력 등) |
@@ -145,6 +145,8 @@ merge(local, remote):
 ```
 - 삭제도 updatedAt을 갱신하므로 동일 규칙으로 전파된다.
 - 기기 시계가 크게 틀리면 LWW가 어긋날 수 있음 → 허용(가정). 미래 시각(현재+1일 초과) updatedAt은 경고 로그.
+- (Sprint 2) 동기화와 백업 가져오기는 같은 `mergeTransactions()` 를 쓴다. 레코드를 통째로 채택하므로 알 수 없는 필드는 보존된다. `source` 는 1~32자 문자열이면 알 수 없는 값도 거부하지 않고 보존한다(이후 버전 호환).
+- (Sprint 2) 원격 파일은 merge 전에 검증한다: JSON 파싱, `transactions` 배열, `month` = 파일명, 각 거래 §2 검증, `schemaVersion ≤ 1`. 실패한 파일은 merge·PUT 하지 않는다. 상위 schemaVersion 이면 앱 전체 readOnly.
 
 ## 6. 설정(settings.json)
 
@@ -214,19 +216,28 @@ merge(local, remote):
 {
   "me": "husband",
   "github": {
-    "owner": "our-home-ab",
-    "repo": "account-book-data",
+    "owner": "<owner>",
+    "repo": "<data-repo>",
     "branch": "main",
     "token": "<기기에만 저장>"
   },
   "sync": {
     "lastSyncAt": "2026-12-20T03:41:00.000Z",
+    "lastError": null,
     "sha": { "settings.json": "…", "transactions/2026-12.json": "…" },
-    "dirty": ["transactions/2026-12.json"]
+    "dirty": ["transactions/2026-12.json"],
+    "pending": { "transactions/2026-12.json": ["<거래 id>", "…"] }
   }
 }
 ```
 - Sprint 1에서는 `me` 만 사용. `github`, `sync` 는 Sprint 2.
+- `sync.sha`: 마지막으로 원격과 맞춘 파일의 blob sha. 목록의 sha 와 다른 파일만 GET 한다.
+- `sync.dirty`: 원격에 아직 올리지 않은 변경이 있는 경로. 거래·설정 저장과 **같은 localStorage 배치**로 기록되므로 앱을 껐다 켜도 남는다.
+- `sync.pending` (Sprint 2 추가): 경로별로 마지막 push 이후 바뀐 거래 id 목록. "대기 N건" = 모든 dirty 경로의 id 수 합. `settings.json` 변경은 `["settings"]` 1건으로 센다. push 성공 시 해당 경로 항목 삭제.
+- `sync.lastError`: 마지막 동기화 오류(한국어 문구, 토큰·요청 헤더 없음). 성공하면 `null`.
+- 기기 전용 정보만 바뀌었으므로 `schemaVersion` 은 1 그대로. 이전 버전 device 에 `sync` 가 없거나 필드가 빠져 있으면 빈 값으로 보정한다(마이그레이션 불필요).
+- **연결 해제** 시 `github`, `sync` 를 통째로 지운다(로컬 거래·설정은 유지).
+- **첫 연결**(또는 다른 리포·브랜치로 변경) 시 `sync` 를 새로 만들고, 이 기기의 모든 월 파일을 dirty 로, 그 달의 모든 거래 id 를 pending 으로 둔다 → 원격과 merge 후 push(덮어쓰기 아님). `sha["settings.json"]` 이 없으면 원격 settings 를 `updatedAt` 과 상관없이 채택한다(원격이 없으면 로컬 settings 를 올림).
 
 ## 8. inbox 항목 (Sprint 4~, 참고)
 ```json
@@ -255,9 +266,11 @@ merge(local, remote):
 - 선택 필드 `corrupt`: 격리된 손상 데이터가 있을 때만 `[{ "source": "ab:v1:tx:2026-12", "detectedAt": "ISO", "raw": "원본 문자열" }]` 로 포함(복구용). **가져오기 시에는 무시**한다.
 
 ## 10. 손상 데이터 격리 (Sprint 1 리뷰 수정)
-- 대상: `ab:v1:settings`, `ab:v1:device`, `ab:v1:tx:*` 를 읽을 때 `JSON.parse` 실패 또는 최소 구조 불일치(객체 아님 / 월 파일의 `transactions` 가 배열 아님).
+- 대상: `ab:v1:settings`, `ab:v1:tx:*` 를 읽을 때 `JSON.parse` 실패 또는 최소 구조 불일치(객체 아님 / 월 파일의 `transactions` 가 배열 아님).
 - 처리: 원본 문자열을 `ab:v1:corrupt:…` 키에 `{ source, detectedAt, raw }` JSON 으로 옮기고 원래 키는 삭제 → 그 자리는 빈 값(기본값)으로 다시 쓸 수 있고 원본은 남는다.
 - 격리 키 쓰기도 실패(용량 부족 등)하면 원본을 원래 키에 그대로 두고 **그 키의 쓰기를 막는다**(덮어쓰기 방지). 이 경우 백업의 `months` 에서는 빠지고 `corrupt` 에 원본이 담긴다.
+- **비밀값 키(`ab:v1:device` — 토큰, Sprint 3 이후 AI 키 등)는 격리하지 않는다**(Sprint 2 리뷰 수정). 손상되면 원문을 버리고 `{ "me": null }` 로 다시 시작한다(연결은 다시 입력). 일반 규칙: 비밀값은 백업·격리·로그에 절대 포함되지 않는다. 이중 방어로 격리 목록·백업 `corrupt` 에서 device 출처 항목은 항상 제외하고, 이전 버전이 남긴 `ab:v1:corrupt:device:…` 키는 시작 시 삭제한다.
+- 월 파일·settings 를 격리하면 같은 배치로 `device.sync.sha[해당 경로]` 를 지운다 → 다음 동기화가 원격을 먼저 받아 merge 한 뒤 push(빈 로컬이 원격을 덮어쓰지 않게). 시작 시 모든 월 키를 한 번 검사한다.
 - 앱은 시작 시 배너, 설정 > 백업에 "손상 데이터 N건 보관 중"을 표시한다.
 - 동기화 대상 아님(기기 전용). 기존 파일 구조는 바뀌지 않으므로(키 추가·백업 선택 필드 추가만) `schemaVersion` 은 1 유지.
 

@@ -1,11 +1,14 @@
 // 앱 진입점: 상태, 탭 전환, 서비스 워커 등록
 import * as store from './store.js';
+import * as sync from './sync.js';
 import { currentMonth } from './model.js';
 import { clear, toast } from './ui/dom.js';
 import { renderDashboard } from './ui/dashboard.js';
 import { renderList } from './ui/list.js';
 import { renderSettings } from './ui/settings.js';
-import { openEntry, closeEntry } from './ui/entry.js';
+import { openEntry, closeEntry, isEntryOpen, onEntryClosed } from './ui/entry.js';
+import { refreshSyncBadges } from './ui/syncstatus.js';
+import { refreshSyncInfo } from './ui/syncsettings.js';
 import { showOnboarding } from './ui/onboarding.js';
 import { APP_VERSION } from './version.js';
 
@@ -20,8 +23,15 @@ const VIEWS = { dashboard: renderDashboard, list: renderList, settings: renderSe
 const ctx = {
   state,
   store,
+  sync,
   toast,
   render,
+  /** 상태 표시 탭 → 설정 > 동기화 */
+  openSyncSettings() {
+    setTab('settings');
+    const el = document.getElementById('sync');
+    if (el) el.scrollIntoView({ block: 'start' });
+  },
   setMonth(ym) {
     if (ym === state.month) return;
     state.month = ym;
@@ -44,6 +54,24 @@ const ctx = {
     }
   },
 };
+
+let deferredRender = false;
+/** 입력 시트가 열려 있거나 설정 입력 중이면 끝난 뒤에 다시 그림 (입력값 보존) */
+function renderWhenIdle() {
+  if (isEntryOpen()) { deferredRender = true; return; }
+  const a = document.activeElement;
+  if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') && document.getElementById('view').contains(a)) {
+    deferredRender = true;
+    a.addEventListener('blur', () => {
+      setTimeout(() => {
+        if (deferredRender && !isEntryOpen()) { deferredRender = false; render(); }
+      }, 0);
+    }, { once: true });
+    return;
+  }
+  deferredRender = false;
+  render();
+}
 
 function render() {
   const view = document.getElementById('view');
@@ -94,6 +122,12 @@ function showBanner(lines) {
     el.append(p);
   }
   el.hidden = lines.length === 0;
+}
+
+const bannerState = { readOnly: false, corrupt: 0 };
+function updateBanner() {
+  bannerState.readOnly = store.isReadOnly();
+  showBanner(bannerLines(bannerState));
 }
 
 function bannerLines(res) {
@@ -207,7 +241,9 @@ function registerServiceWorker() {
 function boot() {
   const res = store.init();
   if (res.error) toast(res.error.message, { type: 'error', duration: 5000 });
-  showBanner(bannerLines(res));
+  else if (res.deviceReset) toast('이 기기 설정이 손상되어 초기화했어요. 동기화를 쓰려면 설정 → 동기화에서 다시 연결해 주세요.', { type: 'error', duration: 5000 });
+  bannerState.corrupt = res.corrupt;
+  updateBanner();
   requestPersist();
 
   bindTabbar();
@@ -217,8 +253,27 @@ function boot() {
   window.addEventListener('storage', (e) => {
     if (e.key && !e.key.startsWith('ab:v1:')) return;
     store.invalidate();
-    render();
+    store.recheckReadOnly(); // Sprint 1 리뷰 🟢-3
+    updateBanner();
+    renderWhenIdle();
   });
+
+  // 동기화: 상태 표시 갱신, 상대 기기에서 받은 변경은 새로고침 없이 반영
+  onEntryClosed(() => {
+    if (deferredRender) { deferredRender = false; render(); }
+  });
+  sync.onEvent((ev) => {
+    if (ev.type === 'status') {
+      refreshSyncBadges(ctx);
+      refreshSyncInfo(ctx);
+      if (store.isReadOnly() !== bannerState.readOnly) updateBanner();
+    } else if (ev.type === 'remote') {
+      renderWhenIdle();
+    } else if (ev.type === 'notice') {
+      toast(ev.message, { duration: 3500 });
+    }
+  });
+  setInterval(() => refreshSyncBadges(ctx), 30 * 1000); // '3분 전' 갱신
 
   // 앱을 켜 둔 채 달이 바뀌면: 보던 달이 '이번 달'이었을 때만 새 이번 달로 갱신
   let lastCurrent = currentMonth();
@@ -238,6 +293,7 @@ function boot() {
   });
 
   if (!store.getDevice().me) showOnboarding(ctx, () => render());
+  sync.start();
 }
 
 registerServiceWorker();

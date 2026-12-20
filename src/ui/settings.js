@@ -2,6 +2,7 @@
 import { h } from './dom.js';
 import { MEMBERS, DEVICE_USERS, MEMBER_NAME_MAX, charCount, todayLocal } from '../model.js';
 import { APP_VERSION, SPRINT } from '../version.js';
+import { syncPanel, refreshSyncInfo } from './syncsettings.js';
 
 export function renderSettings(ctx, root) {
   const { store } = ctx;
@@ -30,7 +31,8 @@ export function renderSettings(ctx, root) {
     const id = `name-${m}`;
     const err = h('p', { class: 'field-error', 'aria-live': 'polite' });
     const input = h('input', {
-      id, class: 'input', type: 'text', maxlength: String(MEMBER_NAME_MAX * 2), // 이모지(2~4 코드 단위) 허용, 실제 제한은 글자 수 검증 value: settings.members[m].name,
+      // maxlength 는 이모지(2~4 코드 단위)를 허용하려고 여유 있게, 실제 제한은 글자 수 검증
+      id, class: 'input', type: 'text', maxlength: String(MEMBER_NAME_MAX * 2), value: settings.members[m].name,
       autocomplete: 'off', enterkeyhint: 'done',
     });
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); input.blur(); } });
@@ -77,9 +79,12 @@ export function renderSettings(ctx, root) {
       h('p', { class: 'muted small' }, `1~${MEMBER_NAME_MAX}자. 바꿔도 기존 내역은 그대로 유지돼요.`),
       nameFields,
     ),
+    syncPanel(ctx),
     h('section', { class: 'panel' },
       h('h2', { class: 'panel-title' }, '백업'),
-      h('p', { class: 'muted small' }, `지금은 이 기기에만 저장돼요 (거래 ${txCount.toLocaleString('ko-KR')}건 · ${months.length}개월). 아이폰은 저장소가 지워질 수 있으니 가끔 백업해 두세요.`),
+      h('p', { class: 'muted small' }, store.getConnection()
+        ? `이 기기: 거래 ${txCount.toLocaleString('ko-KR')}건 · ${months.length}개월. GitHub 와 동기화 중이지만, 가끔 백업 파일도 만들어 두면 안심이에요.`
+        : `지금은 이 기기에만 저장돼요 (거래 ${txCount.toLocaleString('ko-KR')}건 · ${months.length}개월). 아이폰은 저장소가 지워질 수 있으니 가끔 백업해 두세요.`),
       corruptCount > 0
         ? h('p', { class: 'field-error' }, `손상된 저장 데이터 ${corruptCount}건을 따로 보관 중이에요. 백업을 내보내면 원본이 함께 담겨요.`)
         : null,
@@ -94,6 +99,7 @@ export function renderSettings(ctx, root) {
       h('p', { class: 'muted' }, `v${APP_VERSION} · ${SPRINT}`),
     ),
   );
+  refreshSyncInfo(ctx);
 }
 
 async function onExport(ctx) {

@@ -1,0 +1,175 @@
+// 설정 > 동기화 (B-007, B-010). 리포·브랜치·토큰 입력, 연결 테스트·저장·해제, 상태, 도움말.
+import { h } from './dom.js';
+import { parseRepo, isValidBranch, maskToken, testConnection } from '../github.js';
+import { relativeTime } from './syncstatus.js';
+
+const TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new';
+
+// 리포 입력란이 비어 있을 때 채우는 제안값(토큰 아님 · 사용자가 바꿀 수 있음)
+const SUGGESTED_REPO = 'yoonwooseong/account-book-data';
+
+function readForm(ctx, repoIn, branchIn, tokenIn) {
+  const r = parseRepo(repoIn.value);
+  if (!r) return { error: '리포는 owner/repo 형식으로 입력하세요.' };
+  const branch = branchIn.value.trim() || 'main';
+  if (!isValidBranch(branch)) return { error: '브랜치 이름이 올바르지 않아요.' };
+  const typed = tokenIn.value.replace(/\s+/g, '');
+  const cur = ctx.store.getConnection();
+  const token = typed || (cur ? cur.token : '');
+  if (!token) return { error: '토큰을 붙여 넣으세요.' };
+  if (!/^[A-Za-z0-9_]+$/.test(token)) return { error: '토큰 형식이 올바르지 않아요. 다시 복사해 붙여 넣으세요.' };
+  return { conn: { owner: r.owner, repo: r.repo, branch, token } };
+}
+
+function helpBlock() {
+  const li = (...c) => h('li', null, ...c);
+  return h('details', { class: 'help' },
+    h('summary', null, '도움말: 토큰 만들기 · 두 번째 기기 · 분실 시'),
+    h('ol', { class: 'help-list' },
+      li(h('strong', null, '토큰 만드는 법'), ' — GitHub → Settings → Developer settings → Fine-grained tokens → Generate new token. ',
+        'Repository access 는 ', h('strong', null, 'Only select repositories'), ' 로 데이터 리포 1개만 고르고, ',
+        'Permissions 의 ', h('strong', null, 'Contents: Read and write'), ' 를 켭니다. 만료는 1년을 권장해요. ',
+        h('a', { href: TOKEN_URL, target: '_blank', rel: 'noopener noreferrer' }, '토큰 만들기 페이지 열기')),
+      li(h('strong', null, '두 번째 기기 등록'), ' — 같은 토큰을 그 기기의 앱(홈 화면에 추가한 앱) 안에서 직접 붙여 넣으세요. ',
+        'Safari 탭과 홈 화면 앱은 저장소가 따로라서, 홈 화면 앱에서 입력해야 해요. ',
+        '메신저로 토큰을 보내지 말고, 보냈다면 바로 지우세요.'),
+      li(h('strong', null, '폰 분실 · 토큰 유출 시'), ' — GitHub → Settings → Developer settings → Fine-grained tokens 에서 해당 토큰을 ',
+        h('strong', null, 'Revoke'), ' → 새 토큰 발급 → 남은 기기에 새 토큰을 입력하세요. 데이터는 리포에 그대로 남아요.'),
+      li(h('strong', null, '커밋 작성자'), ' — 두 기기가 같은 토큰을 쓰므로 GitHub 커밋 작성자는 한 사람으로 찍혀요. ',
+        '누가 입력했는지는 앱의 입력자 기록(이 기기 사용자)으로 구분해요.'),
+    ),
+  );
+}
+
+function formatTime(iso) {
+  if (!iso) return '없음';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '없음';
+  return `${d.toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })} (${relativeTime(iso)})`;
+}
+
+/** 상태 영역만 갱신 (입력 중인 칸을 지우지 않기 위해 화면 전체를 다시 그리지 않음) */
+export function refreshSyncInfo(ctx) {
+  const box = document.querySelector('[data-sync-info]');
+  if (!box) return;
+  const st = ctx.sync.getStatus();
+  const set = (k, v) => { const el = box.querySelector(`[data-k="${k}"]`); if (el) el.textContent = v; };
+  set('last', formatTime(st.lastSyncAt));
+  set('pending', st.pending ? `${st.pending.toLocaleString('ko-KR')}건` : '없음');
+  set('error', st.lastError || '없음');
+  set('state', { syncing: '동기화 중…', offline: '오프라인', error: '실패', ok: '정상', local: '연결 안 됨' }[st.state] || '');
+  const err = box.querySelector('[data-k="error"]');
+  if (err) err.classList.toggle('text-danger', !!st.lastError);
+  const btn = box.querySelector('[data-k="now"]');
+  if (btn) btn.disabled = st.state === 'syncing';
+}
+
+export function syncPanel(ctx) {
+  const { store } = ctx;
+  const conn = store.getConnection();
+  const result = h('p', { class: 'sync-result', 'aria-live': 'polite' });
+  const show = (text, tone = 'info') => {
+    result.textContent = text;
+    result.className = `sync-result sync-result-${tone}`;
+  };
+
+  const repoIn = h('input', {
+    id: 'sync-repo', class: 'input', type: 'text', placeholder: 'owner/repo',
+    value: conn ? `${conn.owner}/${conn.repo}` : SUGGESTED_REPO,
+    autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', inputmode: 'url',
+  });
+  const branchIn = h('input', {
+    id: 'sync-branch', class: 'input', type: 'text', placeholder: 'main',
+    value: conn ? conn.branch : 'main',
+    autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
+  });
+  const tokenIn = h('input', {
+    id: 'sync-token', class: 'input', type: 'password',
+    placeholder: conn ? '바꾸려면 새 토큰 붙여넣기' : 'github_pat_…',
+    autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
+  });
+
+  let busy = false;
+  const buttons = [];
+  const setBusy = (b) => { busy = b; for (const x of buttons) x.disabled = b; };
+
+  const onTest = async () => {
+    if (busy) return;
+    const f = readForm(ctx, repoIn, branchIn, tokenIn);
+    if (f.error) { show(f.error, 'error'); return; }
+    setBusy(true);
+    show('확인 중…');
+    const r = await testConnection(f.conn);
+    setBusy(false);
+    show(r.warning ? `${r.message} · ⚠️ ${r.warning}` : r.message, r.ok ? (r.warning ? 'warn' : 'ok') : 'error');
+  };
+
+  const onSave = async () => {
+    if (busy) return;
+    const f = readForm(ctx, repoIn, branchIn, tokenIn);
+    if (f.error) { show(f.error, 'error'); return; }
+    setBusy(true);
+    show('연결 확인 중…');
+    const r = await testConnection(f.conn);
+    setBusy(false);
+    if (!r.canSave) {
+      show(r.message, 'error'); // 공개 리포·권한 오류·네트워크 오류는 저장하지 않음
+      return;
+    }
+    ctx.sync.cancel(); // 옛 연결로 진행 중인 동기화가 새 연결 상태를 건드리지 않게
+    if (!ctx.safely(() => store.connect(f.conn))) return;
+    tokenIn.value = '';
+    ctx.toast(r.warning ? `저장했어요. ${r.warning}` : '연결했어요. 동기화를 시작해요', { duration: r.warning ? 4500 : 2600, type: r.warning ? 'error' : 'info' });
+    ctx.render();
+    ctx.sync.requestSync();
+  };
+
+  const onDisconnect = () => {
+    if (!window.confirm('연결을 해제할까요?\n이 기기의 토큰과 동기화 정보가 지워져요. 거래 내역은 이 기기에 그대로 남아요.')) return;
+    ctx.sync.cancel();
+    if (!ctx.safely(() => store.disconnect())) return;
+    ctx.toast('연결을 해제했어요. 이제 이 기기에만 저장돼요');
+    ctx.render();
+  };
+
+  const testBtn = h('button', { type: 'button', class: 'btn', onclick: onTest }, '연결 테스트');
+  const saveBtn = h('button', { type: 'button', class: 'btn btn-primary', onclick: onSave }, '저장');
+  buttons.push(testBtn, saveBtn);
+
+  const field = (id, label, input, extra) => h('div', { class: 'sync-field' },
+    h('label', { for: id, class: 'name-label' }, label), input, extra || null);
+
+  let info = null;
+  if (conn) {
+    const nowBtn = h('button', {
+      type: 'button', class: 'btn btn-block', 'data-k': 'now',
+      onclick: () => { ctx.sync.requestSync(); },
+    }, '지금 동기화');
+    const row = (k, label) => h('div', null, h('dt', null, label), h('dd', { 'data-k': k }));
+    info = h('div', { class: 'sync-info', 'data-sync-info': '' },
+      h('dl', { class: 'kv' },
+        row('state', '상태'),
+        row('last', '마지막 성공'),
+        row('pending', '대기'),
+        row('error', '마지막 오류'),
+      ),
+      nowBtn,
+    );
+  }
+
+  const panel = h('section', { class: 'panel', id: 'sync' },
+    h('h2', { class: 'panel-title' }, '동기화'),
+    h('p', { class: 'muted small' }, conn
+      ? `연결됨: ${conn.owner}/${conn.repo} (${conn.branch})`
+      : '비공개 GitHub 리포에 저장해 두 기기에서 함께 써요. 연결 전에는 이 기기에만 저장돼요.'),
+    info,
+    field('sync-repo', '리포 (owner/repo)', repoIn),
+    field('sync-branch', '브랜치', branchIn),
+    field('sync-token', '토큰', tokenIn, conn ? h('p', { class: 'muted small token-mask' }, `저장된 토큰: ${maskToken(conn.token)}`) : null),
+    result,
+    h('div', { class: 'btn-row' }, testBtn, saveBtn),
+    conn ? h('button', { type: 'button', class: 'btn btn-danger btn-block sync-disconnect', onclick: onDisconnect }, '연결 해제') : null,
+    helpBlock(),
+  );
+  return panel;
+}

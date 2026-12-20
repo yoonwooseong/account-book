@@ -1,11 +1,14 @@
 // 순수 함수 모음: 날짜·금액 형식, 검증, 집계, merge.
 // DOM·localStorage 에 의존하지 않는다 (콘솔에서 바로 검증 가능).
+import { SCHEMA_VERSION } from './version.js';
 
 export const TYPES = ['expense', 'income', 'saving'];
 export const TYPE_LABEL = { expense: '지출', income: '수입', saving: '저축' };
 export const MEMBERS = ['husband', 'wife', 'joint'];
 export const DEVICE_USERS = ['husband', 'wife'];
+// 알려진 source 값(참고용). 검증은 "1~SOURCE_MAX 자 문자열"이면 통과하고 그 밖의 값도 보존한다(이후 버전 호환).
 export const SOURCES = ['manual', 'csv', 'sms', 'paste'];
+export const SOURCE_MAX = 32;
 export const MAX_AMOUNT = 9999999999;
 export const MEMO_MAX = 100;
 export const MEMBER_NAME_MAX = 10;
@@ -161,7 +164,8 @@ export function validateTransaction(tx) {
   if (!MEMBERS.includes(tx.member)) return `사용자(member)가 올바르지 않아요: ${String(tx.member)}`;
   if (tx.memo != null && (typeof tx.memo !== 'string' || tx.memo.length > MEMO_MAX)) return `메모는 ${MEMO_MAX}자 이하여야 해요.`;
   if (typeof tx.fixed !== 'boolean') return 'fixed 값이 올바르지 않아요.';
-  if (!SOURCES.includes(tx.source)) return `source 값이 올바르지 않아요: ${String(tx.source)}`;
+  // 알 수 없는 source 값(이후 버전)은 거부하지 않고 보존한다 — 문자열이기만 하면 됨
+  if (typeof tx.source !== 'string' || !tx.source || tx.source.length > SOURCE_MAX) return `source 값이 올바르지 않아요: ${String(tx.source).slice(0, SOURCE_MAX)}`;
   if (!isIsoTime(tx.createdAt) || !isIsoTime(tx.updatedAt)) return '생성/수정 시각 형식이 올바르지 않아요.';
   if (!DEVICE_USERS.includes(tx.createdBy) || !DEVICE_USERS.includes(tx.updatedBy)) return 'createdBy/updatedBy 값이 올바르지 않아요.';
   if (typeof tx.deleted !== 'boolean') return 'deleted 값이 올바르지 않아요.';
@@ -177,9 +181,40 @@ export function compareForDisplay(a, b) {
   return 0;
 }
 
-/** 저장용: 날짜 오름차순 → createdAt 오름차순 (git diff 깔끔) */
+/** 저장용: 날짜 오름차순 → createdAt 오름차순 → id (git diff 깔끔, 기기마다 같은 순서) */
 export function compareForStorage(a, b) {
-  return -compareForDisplay(a, b);
+  const d = -compareForDisplay(a, b);
+  if (d) return d;
+  const ai = String(a.id);
+  const bi = String(b.id);
+  return ai < bi ? -1 : ai > bi ? 1 : 0;
+}
+
+// ---------- settings 검증 (백업·원격 공용, data-schema §6) ----------
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * settings 객체 검증. 문제 없으면 null, 있으면 { code, message }.
+ * code: 'version'(상위 schemaVersion) | 'format'
+ */
+export function validateSettings(s, now = Date.now()) {
+  const bad = (m) => ({ code: 'format', message: m });
+  if (!s || typeof s !== 'object' || Array.isArray(s)) return bad('settings 가 객체가 아님');
+  if (Number(s.schemaVersion) > SCHEMA_VERSION) return { code: 'version', message: '상위 버전' };
+  if (!isIsoTime(s.updatedAt)) return bad('updatedAt 형식');
+  if (Date.parse(s.updatedAt) > now + DAY_MS) return bad('updatedAt 이 미래 시각');
+  const m = s.members;
+  if (!m || typeof m !== 'object' || Array.isArray(m)) return bad('members');
+  for (const k of MEMBERS) {
+    if (!m[k] || typeof m[k] !== 'object' || typeof m[k].name !== 'string' || !m[k].name) return bad(`members.${k}`);
+  }
+  if (!Array.isArray(s.categories) || s.categories.length < 1) return bad('categories 가 비어 있음');
+  for (const c of s.categories) {
+    if (!c || typeof c !== 'object' || typeof c.id !== 'string' || !c.id
+      || !TYPES.includes(c.type) || typeof c.name !== 'string' || !c.name) return bad('카테고리 항목');
+  }
+  return null;
 }
 
 // ---------- merge (data-schema §5) ----------
@@ -192,26 +227,32 @@ export function pickNewer(a, b) {
   return ab >= bb ? a : b;
 }
 
-/** 레코드 단위 LWW merge. 반환 { transactions, added, updated } */
+/**
+ * 레코드 단위 LWW merge (백업 가져오기·동기화 공용). 알 수 없는 필드는 레코드째 보존된다.
+ * 반환 { transactions, added, updated, changedIds } — changedIds: local 기준으로 바뀐(추가·갱신) id
+ */
 export function mergeTransactions(local, incoming) {
   const map = new Map();
   for (const t of local) map.set(t.id, t);
   let added = 0;
   let updated = 0;
+  const changedIds = [];
   for (const t of incoming) {
     const cur = map.get(t.id);
     if (!cur) {
       map.set(t.id, t);
       added += 1;
+      changedIds.push(t.id);
       continue;
     }
     const win = pickNewer(cur, t);
     if (win !== cur && JSON.stringify(win) !== JSON.stringify(cur)) {
       map.set(t.id, win);
       updated += 1;
+      changedIds.push(t.id);
     }
   }
-  return { transactions: [...map.values()], added, updated };
+  return { transactions: [...map.values()], added, updated, changedIds };
 }
 
 // ---------- 집계 (B-004) ----------

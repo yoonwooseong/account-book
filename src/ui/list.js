@@ -1,5 +1,6 @@
 // SC-2 내역 목록 (B-003)
 import { h, monthPicker, memberBadge, categoryInfo } from './dom.js';
+import { syncBadge } from './syncstatus.js';
 import { compareForDisplay, formatDateHeader, formatSignedAmount, formatWon, MEMBERS, TYPE_LABEL } from '../model.js';
 
 function segmented(label, options, value, onChange) {
@@ -26,6 +27,7 @@ export function renderList(ctx, root) {
 
   root.append(
     h('header', { class: 'topbar' }, monthPicker(ctx)),
+    syncBadge(ctx),
     h('div', { class: 'filters' },
       segmented('구분 필터', [['all', '전체'], ['expense', '지출'], ['income', '수입'], ['saving', '저축']], type, (v) => setFilter({ type: v })),
       segmented('사용자 필터', [['all', '전체'], ...MEMBERS.map((m) => [m, settings.members[m].name])], member, (v) => setFilter({ member: v })),
