@@ -14,6 +14,7 @@ export const MSG = {
   readonly: '읽기 전용 토큰이에요(쓰기 권한 필요)',
   notfound: '리포를 찾을 수 없어요. 이름을 확인하거나, 토큰의 리포 선택에 이 리포가 포함됐는지 확인하세요',
   network: '인터넷 연결을 확인하세요',
+  timeout: 'GitHub 응답이 너무 늦어요. 잠시 뒤 다시 시도할게요',
   ratelimit: 'GitHub 요청 한도를 넘었어요. 잠시 뒤 다시 시도할게요',
   server: 'GitHub 서버 오류예요. 잠시 뒤 다시 시도할게요',
   conflict: '다른 기기와 동시에 저장해 충돌했어요. 다시 시도할게요',
@@ -145,7 +146,7 @@ const encPath = (p) => String(p).split('/').map(encodeURIComponent).join('/');
 /**
  * conn = { owner, repo, branch, token }, opts.fetch = 테스트용 대체 fetch
  */
-export function createClient(conn, { fetch: fetchImpl } = {}) {
+export function createClient(conn, { fetch: fetchImpl, timeoutMs = 30000 } = {}) {
   const doFetch = fetchImpl || ((...a) => globalThis.fetch(...a));
   const { owner, repo, branch, token } = conn;
   const repoBase = `${API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
@@ -158,7 +159,12 @@ export function createClient(conn, { fetch: fetchImpl } = {}) {
       'X-GitHub-Api-Version': '2022-11-28',
     };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
+    // 시간 제한: 본문까지 받는 시간. 넘으면 네트워크 오류와 같게 다룬다(PUT 이 서버에 반영됐을 수 있어 응답 유실과 같은 규칙으로 복구)
+    const ac = typeof AbortController === 'function' ? new AbortController() : null;
+    let timedOut = false;
+    const timer = ac ? setTimeout(() => { timedOut = true; ac.abort(); }, timeoutMs) : null;
     let res;
+    let data = null;
     try {
       res = await doFetch(url, {
         method,
@@ -166,13 +172,16 @@ export function createClient(conn, { fetch: fetchImpl } = {}) {
         body: body === undefined ? undefined : JSON.stringify(body),
         cache: 'no-store',
         credentials: 'omit',
+        signal: ac ? ac.signal : undefined,
       });
+      try { data = await res.json(); } catch (_) { data = null; }
+      if (timedOut) throw new Error('timeout');
     } catch (_) {
       // 원래 오류 객체(요청 정보 포함 가능)는 버리고 종류만 남긴다
-      throw new GitHubError('network', 0);
+      throw new GitHubError('network', 0, timedOut ? MSG.timeout : MSG.network);
+    } finally {
+      if (ac) clearTimeout(timer);
     }
-    let data = null;
-    try { data = await res.json(); } catch (_) { data = null; }
     if (res.ok) return { status: res.status, data };
     const ghMsg = data && typeof data.message === 'string' ? data.message : '';
     const s = res.status;

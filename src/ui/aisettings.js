@@ -1,6 +1,8 @@
 // 설정 > 사진 자동 인식 (B-030 Claude, B-034 Groq, B-035 기기 안, B-036 방식 선택).
 // 키는 device.ai 에만 저장(기기 전용 비밀값 — 백업·동기화·로그 제외). 기본 방식은 '자동'이라 아무것도 안 해도 사진 인식이 된다.
 import { h } from './dom.js';
+import { foldPanel, setFoldStatus, keepOpen, keepInput, dropDrafts } from './fold.js';
+import { pickMethod, groqReady, claudeReady } from '../import/method.js';
 import { nowIso, formatNumber } from '../model.js';
 import { MODELS, maskKey, isValidKeyFormat, testKey } from '../import/claude.js';
 import { DEFAULT_GROQ_MODEL, isValidGroqKey, isValidModelId, maskGroqKey, testGroqKey } from '../import/groq.js';
@@ -39,7 +41,7 @@ const MODES = [
 const li = (...c) => h('li', null, ...c);
 
 function claudeHelp() {
-  return h('details', { class: 'help' },
+  return keepOpen(h('details', { class: 'help' },
     h('summary', null, '도움말: Claude 키 발급 · 안전하게 쓰기'),
     h('ol', { class: 'help-list' },
       li(h('strong', null, '키 발급'), ' — Claude Console → API keys 에서 새 키를 만들어 복사합니다. ',
@@ -48,11 +50,11 @@ function claudeHelp() {
         h('strong', null, '만료 기한(예: 30일)'), '을 정하고, Spend limits 에서 ', h('strong', null, '월 사용 한도'), '를 낮게 잡아 두세요.'),
       li(h('strong', null, '유출이 의심되면'), ' — Console 의 API keys 에서 그 키를 Disable 또는 Delete 하고 새 키를 넣으세요.'),
     ),
-  );
+  ), 'claude-help');
 }
 
 function groqHelp() {
-  return h('details', { class: 'help' },
+  return keepOpen(h('details', { class: 'help' },
     h('summary', null, '도움말: Groq 무료 키 발급 · 데이터 보관 끄기'),
     h('ol', { class: 'help-list' },
       li(h('strong', null, '키 발급(무료, 카드 등록 없음)'), ' — console.groq.com 에 가입 → API Keys → Create API Key → 복사해서 위 칸에 붙여 넣고 ', h('strong', null, '키 저장'), '. ',
@@ -61,21 +63,21 @@ function groqHelp() {
       li(h('strong', null, '유출이 의심되면'), ' — 콘솔 API Keys 에서 그 키를 삭제하고 새 키를 넣으세요. 무료 플랜이라 요금은 나가지 않지만 무료 한도를 남이 쓸 수 있어요.'),
       li(h('strong', null, '두 번째 기기'), ' — 키는 이 기기에만 저장되고 동기화·백업되지 않아요. 다른 기기는 그 기기의 앱에서 직접 붙여 넣으세요(전달 기능 없음).'),
     ),
-  );
+  ), 'groq-help');
 }
 
 function groqSection(ctx, ai) {
   const { store } = ctx;
   const result = h('p', { class: 'sync-result', 'aria-live': 'polite' });
   const show = (text, tone = 'info') => { result.textContent = text; result.className = `sync-result sync-result-${tone}`; };
-  const keyIn = h('input', {
+  const keyIn = keepInput(h('input', {
     id: 'groq-key', class: 'input', type: 'password', placeholder: ai.groq.apiKey ? '바꾸려면 새 키 붙여넣기' : 'gsk_…',
     autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
-  });
-  const modelIn = h('input', {
+  }));
+  const modelIn = keepInput(h('input', {
     id: 'groq-model', class: 'input', type: 'text', value: ai.groq.model, placeholder: DEFAULT_GROQ_MODEL,
     autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
-  });
+  }));
   const typedKey = () => keyIn.value.replace(/\s+/g, '');
   const typedModel = () => modelIn.value.trim() || DEFAULT_GROQ_MODEL;
   const badKey = '키 형식이 올바르지 않아요(gsk_ 로 시작). 다시 복사해 붙여 넣으세요.';
@@ -111,7 +113,7 @@ function groqSection(ctx, ai) {
       const patch = { model };
       if (key) { patch.apiKey = key; patch.consentAt = cur.groq.consentAt || nowIso(); }
       if (!ctx.safely(() => store.setAi({ groq: patch }))) return;
-      keyIn.value = '';
+      dropDrafts('groq-key', 'groq-model');
       ctx.toast(key ? 'Groq 키를 이 기기에 저장했어요. 이제 사진을 올리면 Groq 가 읽어요' : '모델 ID 를 바꿨어요');
       ctx.render();
     },
@@ -161,6 +163,7 @@ function localSection(ctx, ai) {
     getBtn.hidden = has;
     delBtn.hidden = !has;
     if (!has && store.getAi().local.downloadedAt) ctx.safely(() => store.setAi({ local: { engine: null, downloadedAt: null, bytes: 0 } }));
+    setFoldStatus('ai', aiSummary(store));
   };
   getBtn.addEventListener('click', async () => {
     if (ac) { ac.abort(); return; }
@@ -215,10 +218,10 @@ function claudeSection(ctx, ai) {
     ctx.render();
   });
 
-  const keyIn = h('input', {
+  const keyIn = keepInput(h('input', {
     id: 'ai-key', class: 'input', type: 'password', placeholder: ai.apiKey ? '바꾸려면 새 키 붙여넣기' : 'sk-ant-…',
     autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
-  });
+  }));
   const typedKey = () => keyIn.value.replace(/\s+/g, '');
 
   const modelSeg = h('div', { class: 'segmented ai-models', role: 'radiogroup', 'aria-label': '모델' },
@@ -249,7 +252,7 @@ function claudeSection(ctx, ai) {
     if (!key) { show('API 키를 붙여 넣으세요.', 'error'); return; }
     if (!isValidKeyFormat(key)) { show('키 형식이 올바르지 않아요(sk-ant- 로 시작). 다시 복사해 붙여 넣으세요.', 'error'); return; }
     if (!ctx.safely(() => store.setAi({ apiKey: key }))) return;
-    keyIn.value = '';
+    dropDrafts('ai-key');
     ctx.toast('API 키를 이 기기에 저장했어요');
     ctx.render();
   };
@@ -262,7 +265,7 @@ function claudeSection(ctx, ai) {
   const testBtn = h('button', { type: 'button', class: 'btn', onclick: onTest }, '연결 테스트');
   const saveBtn = h('button', { type: 'button', class: 'btn btn-primary', onclick: onSaveKey }, '키 저장');
 
-  return h('details', { class: 'ai-sub help', id: 'ai-claude', open: ai.enabled || !!ai.apiKey },
+  return keepOpen(h('details', { class: 'ai-sub help', id: 'ai-claude' },
     h('summary', null, 'Claude (유료, 선택)'),
     h('p', { class: 'muted small' }, '본인 Claude API 키로 읽어요(캡쳐 1장 약 2원). Groq 키가 있으면 자동 방식에서는 Groq 를 먼저 써요.'),
     h('div', { class: 'switch-row' }, h('label', { for: 'ai-enabled', class: 'switch-label' }, 'Claude 사용'), toggle),
@@ -276,7 +279,17 @@ function claudeSection(ctx, ai) {
     h('div', { class: 'btn-row ai-buttons' }, testBtn, saveBtn),
     ai.apiKey ? h('button', { type: 'button', class: 'btn btn-danger btn-block sync-disconnect', onclick: onDelete }, '키 삭제') : null,
     claudeHelp(),
-  );
+  ), 'ai-claude', ai.enabled || !!ai.apiKey);
+}
+
+/** 제목 줄 상태: 지금 사진을 올리면 실제로 쓰일 방식. 고른 방식의 키가 없으면 그것부터 알린다 */
+export function aiSummary(store) {
+  const ai = store.getAi();
+  if (ai.mode === 'groq' && !groqReady(ai)) return { text: 'Groq 키 없음', warn: true };
+  if (ai.mode === 'claude' && !claudeReady(ai)) return { text: 'Claude 설정 필요', warn: true };
+  const m = pickMethod(ai, { online: navigator.onLine !== false, localSupported: isOcrSupported(), localDownloaded: !!ai.local.downloadedAt });
+  if (m === 'livetext') return { text: '자동 인식 안 됨', warn: true };
+  return { text: { groq: 'Groq 무료 AI', claude: 'Claude', local: '기기 안에서 인식' }[m] };
 }
 
 export function aiPanel(ctx) {
@@ -290,8 +303,7 @@ export function aiPanel(ctx) {
         onclick: () => { if (ctx.safely(() => store.setAi({ mode: id }))) ctx.render(); },
       }, label);
     }));
-  return h('section', { class: 'panel', id: 'ai' },
-    h('h2', { class: 'panel-title' }, '사진 자동 인식'),
+  return foldPanel('ai', '사진 자동 인식', aiSummary(store),
     h('p', { class: 'muted small' }, '불러오기에서 사진을 찍거나 고르면 자동으로 읽어요. 그대로 두면 Groq 키가 있을 땐 Groq 무료 AI, 없으면 기기 안에서 읽어요.'),
     h('div', { class: 'field-label' }, '방식'),
     modeSeg,

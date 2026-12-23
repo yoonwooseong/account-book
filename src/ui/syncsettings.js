@@ -1,7 +1,8 @@
 // 설정 > 동기화 (B-007, B-010). 리포·브랜치·토큰 입력, 연결 테스트·저장·해제, 상태, 도움말.
 import { h } from './dom.js';
 import { parseRepo, isValidBranch, maskToken, testConnection } from '../github.js';
-import { relativeTime } from './syncstatus.js';
+import { relativeTime, syncSummary } from './syncstatus.js';
+import { foldPanel, keepOpen, keepInput, dropDrafts } from './fold.js';
 
 const TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new';
 
@@ -23,8 +24,8 @@ function readForm(ctx, repoIn, branchIn, tokenIn) {
 
 function helpBlock() {
   const li = (...c) => h('li', null, ...c);
-  return h('details', { class: 'help' },
-    h('summary', null, '도움말: 토큰 만들기 · 두 번째 기기 · 분실 시'),
+  return keepOpen(h('details', { class: 'help' },
+    h('summary', null, '도움말: 토큰 만들기 · 두 번째 기기 · 암호화 · 분실 시'),
     h('ol', { class: 'help-list' },
       li(h('strong', null, '토큰 만드는 법'), ' — GitHub → Settings → Developer settings → Fine-grained tokens → Generate new token. ',
         'Repository access 는 ', h('strong', null, 'Only select repositories'), ' 로 데이터 리포 1개만 고르고, ',
@@ -32,13 +33,18 @@ function helpBlock() {
         h('a', { href: TOKEN_URL, target: '_blank', rel: 'noopener noreferrer' }, '토큰 만들기 페이지 열기')),
       li(h('strong', null, '두 번째 기기 등록'), ' — 같은 토큰을 그 기기의 앱(홈 화면에 추가한 앱) 안에서 직접 붙여 넣으세요. ',
         'Safari 탭과 홈 화면 앱은 저장소가 따로라서, 홈 화면 앱에서 입력해야 해요. ',
-        '메신저로 토큰을 보내지 말고, 보냈다면 바로 지우세요.'),
+        '내역을 암호화했다면 저장 직후 아래 내역 암호화 칸에 결혼기념일과 코드도 한 번 입력하세요. ',
+        '메신저로 토큰이나 코드를 보내지 말고, 보냈다면 바로 지우세요.'),
+      li(h('strong', null, '내역 암호화'), ' — 켜면 GitHub 에는 암호문만 저장돼요. 결혼기념일과 코드를 모두 잊고 연결된 폰도 없으면 GitHub 데이터는 복구할 수 없어요. ',
+        '암호화하기 전에 올린 내역은 GitHub 의 변경 기록(커밋)에 남아 있어요.'),
+      li(h('strong', null, '코드를 잃어버렸다면'), ' — 먼저 두 폰의 설정 → 내역 암호화 → 코드 보기를 확인하세요. 어디에도 없지만 폰에 내역이 남아 있으면, 백업을 내보낸 뒤 ',
+        h('strong', null, '새 비공개 리포'), '를 만들어(토큰 권한에도 추가) 여기서 리포를 바꾸고 암호화를 다시 시작하세요. 이 폰의 내역이 새 리포로 올라가요.'),
       li(h('strong', null, '폰 분실 · 토큰 유출 시'), ' — GitHub → Settings → Developer settings → Fine-grained tokens 에서 해당 토큰을 ',
-        h('strong', null, 'Revoke'), ' → 새 토큰 발급 → 남은 기기에 새 토큰을 입력하세요. 데이터는 리포에 그대로 남아요.'),
+        h('strong', null, 'Revoke'), ' → 새 토큰 발급 → 남은 기기에 새 토큰을 입력하세요. 데이터는 리포에 그대로 남고, 암호화 코드는 다시 입력하지 않아도 돼요.'),
       li(h('strong', null, '커밋 작성자'), ' — 두 기기가 같은 토큰을 쓰므로 GitHub 커밋 작성자는 한 사람으로 찍혀요. ',
         '누가 입력했는지는 앱의 입력자 기록(이 기기 사용자)으로 구분해요.'),
     ),
-  );
+  ), 'sync-help');
 }
 
 function formatTime(iso) {
@@ -57,7 +63,7 @@ export function refreshSyncInfo(ctx) {
   set('last', formatTime(st.lastSyncAt));
   set('pending', st.pending ? `${st.pending.toLocaleString('ko-KR')}건` : '없음');
   set('error', st.lastError || '없음');
-  set('state', { syncing: '동기화 중…', offline: '오프라인', error: '실패', ok: '정상', local: '연결 안 됨' }[st.state] || '');
+  set('state', { syncing: '동기화 중…', offline: '오프라인', error: '실패', ok: '정상', locked: '잠겨 있음', hold: '올리기 멈춤(암호화 선택 필요)', local: '연결 안 됨' }[st.state] || '');
   const err = box.querySelector('[data-k="error"]');
   if (err) err.classList.toggle('text-danger', !!st.lastError);
   const btn = box.querySelector('[data-k="now"]');
@@ -73,21 +79,21 @@ export function syncPanel(ctx) {
     result.className = `sync-result sync-result-${tone}`;
   };
 
-  const repoIn = h('input', {
+  const repoIn = keepInput(h('input', {
     id: 'sync-repo', class: 'input', type: 'text', placeholder: 'owner/repo',
     value: conn ? `${conn.owner}/${conn.repo}` : SUGGESTED_REPO,
     autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', inputmode: 'url',
-  });
-  const branchIn = h('input', {
+  }));
+  const branchIn = keepInput(h('input', {
     id: 'sync-branch', class: 'input', type: 'text', placeholder: 'main',
     value: conn ? conn.branch : 'main',
     autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
-  });
-  const tokenIn = h('input', {
+  }));
+  const tokenIn = keepInput(h('input', {
     id: 'sync-token', class: 'input', type: 'password',
     placeholder: conn ? '바꾸려면 새 토큰 붙여넣기' : 'github_pat_…',
     autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
-  });
+  }));
 
   let busy = false;
   const buttons = [];
@@ -108,6 +114,8 @@ export function syncPanel(ctx) {
     if (busy) return;
     const f = readForm(ctx, repoIn, branchIn, tokenIn);
     if (f.error) { show(f.error, 'error'); return; }
+    if (conn && (conn.owner !== f.conn.owner || conn.repo !== f.conn.repo || conn.branch !== f.conn.branch) && store.getVault()
+      && !window.confirm(`다른 리포로 바꿀까요?\n${VAULT_LOSS}\n\n${NEW_REPO_NOTE}`)) return;
     setBusy(true);
     show('연결 확인 중…');
     const r = await testConnection(f.conn);
@@ -118,14 +126,21 @@ export function syncPanel(ctx) {
     }
     ctx.sync.cancel(); // 옛 연결로 진행 중인 동기화가 새 연결 상태를 건드리지 않게
     if (!ctx.safely(() => store.connect(f.conn))) return;
-    tokenIn.value = '';
+    dropDrafts('sync-repo', 'sync-branch', 'sync-token');
     ctx.toast(r.warning ? `저장했어요. ${r.warning}` : '연결했어요. 동기화를 시작해요', { duration: r.warning ? 4500 : 2600, type: r.warning ? 'error' : 'info' });
     ctx.render();
-    ctx.sync.requestSync();
+    await ctx.sync.requestSync();
+    // 암호화 여부를 확인했으면 필요한 칸(잠금 풀기 / 암호화하기)을 바로 보여 준다
+    const st = ctx.sync.getStatus().vault;
+    if (ctx.state.tab === 'settings' && !store.getVault() && (st === 'locked' || st === 'none')) ctx.openVault();
   };
 
+  const VAULT_LOSS = '이 기기에서 암호화 코드도 지워져요. 결혼기념일과 코드를 저장해 두셨나요? 코드가 없으면 GitHub 의 내역을 다시 열 수 없어요.';
+  const NEW_REPO_NOTE = '새 리포에는 암호화가 이어지지 않아요. 암호화를 다시 시작하거나 "암호화 없이 올리기"를 고르기 전까지는 올리지 않고, 암호화 없이 올리면 내역이 GitHub 에 그대로 보여요.';
+
   const onDisconnect = () => {
-    if (!window.confirm('연결을 해제할까요?\n이 기기의 토큰과 동기화 정보가 지워져요. 거래 내역은 이 기기에 그대로 남아요.')) return;
+    const extra = store.getVault() ? `\n${VAULT_LOSS}` : '';
+    if (!window.confirm(`연결을 해제할까요?\n이 기기의 토큰과 동기화 정보가 지워져요. 거래 내역은 이 기기에 그대로 남아요.${extra}`)) return;
     ctx.sync.cancel();
     if (!ctx.safely(() => store.disconnect())) return;
     ctx.toast('연결을 해제했어요. 이제 이 기기에만 저장돼요');
@@ -157,8 +172,7 @@ export function syncPanel(ctx) {
     );
   }
 
-  const panel = h('section', { class: 'panel', id: 'sync' },
-    h('h2', { class: 'panel-title' }, '동기화'),
+  return foldPanel('sync', '동기화', syncSummary(ctx.sync.getStatus()),
     h('p', { class: 'muted small' }, conn
       ? `연결됨: ${conn.owner}/${conn.repo} (${conn.branch})`
       : '비공개 GitHub 리포에 저장해 두 기기에서 함께 써요. 연결 전에는 이 기기에만 저장돼요.'),
@@ -171,5 +185,4 @@ export function syncPanel(ctx) {
     conn ? h('button', { type: 'button', class: 'btn btn-danger btn-block sync-disconnect', onclick: onDisconnect }, '연결 해제') : null,
     helpBlock(),
   );
-  return panel;
 }

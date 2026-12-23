@@ -20,11 +20,29 @@ export function statusLabel(st, now = Date.now()) {
     case 'local': return { text: '이 기기에만 저장', tone: 'muted' };
     case 'syncing': return { text: '동기화 중…', tone: 'busy' };
     case 'error': return { text: '동기화 실패 · 탭하여 확인', tone: 'error' };
+    case 'locked': return { text: st.pending ? `잠겨 있음 · 대기 ${st.pending}건 · 탭하여 풀기` : '잠겨 있음 · 탭하여 풀기', tone: 'warn' };
+    case 'hold': return { text: '아직 올리지 않음 · 탭하여 암호화 선택', tone: 'warn' };
     case 'offline': return { text: st.pending ? `대기 ${st.pending}건 · 오프라인` : '오프라인', tone: 'warn' };
     default:
       if (st.pending) return { text: `대기 ${st.pending}건`, tone: 'warn' };
       if (!st.lastSyncAt) return { text: '동기화 대기', tone: 'muted' };
       return { text: `동기화됨 · ${relativeTime(st.lastSyncAt, now)}`, tone: 'ok' };
+  }
+}
+
+/** 설정 > 동기화 제목 줄 상태 */
+export function syncSummary(st, now = Date.now()) {
+  const wait = st.pending ? `대기 ${st.pending.toLocaleString('ko-KR')}건` : '';
+  switch (st.state) {
+    case 'local': return { text: '연결 안 됨' };
+    case 'syncing': return { text: '동기화 중…' };
+    case 'error': return { text: '동기화 실패', warn: true };
+    case 'locked': return { text: '잠겨서 멈춤', warn: true };
+    case 'hold': return { text: '올리기 멈춤', warn: true };
+    case 'offline': return { text: wait ? `오프라인 · ${wait}` : '오프라인' };
+    default:
+      if (wait) return { text: wait };
+      return { text: st.lastSyncAt ? `동기화됨 · ${relativeTime(st.lastSyncAt, now)}` : '동기화 대기' };
   }
 }
 
@@ -39,7 +57,11 @@ export function syncBadge(ctx) {
   const el = h('button', {
     type: 'button',
     'data-sync-badge': '',
-    onclick: () => ctx.openSyncSettings(),
+    onclick: () => {
+      const st = ctx.sync.getStatus();
+      if (st.vault === 'locked' || st.state === 'hold') ctx.openVault();
+      else ctx.openSyncSettings();
+    },
   }, h('span', { class: 'sync-dot', 'aria-hidden': 'true' }), h('span', { class: 'sync-text' }));
   paint(el, ctx.sync.getStatus());
   return h('div', { class: 'sync-row' }, el);

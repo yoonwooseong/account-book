@@ -1,15 +1,21 @@
 // GitHub 동기화 (B-008 ~ B-010).
 // 1) 루트·transactions 목록으로 원격 sha 확인 → 2) 로컬 sha 와 다른 파일만 GET → 검증 → merge
 // 3) dirty 파일을 하나씩(직렬) PUT. 409 / 422(sha) → 재GET → merge → 재PUT (최대 3회, 0.5s·1s·2s)
+// 암호화(Sprint 4): 원격에 vault.json 이 있으면 받을 때 풀고 올릴 때 잠근다. 맞는 키가 없으면(locked) 받지도 올리지도 않는다.
 // 토큰은 store.getConnection() → github.createClient 로만 전달되고, 여기서는 출력하지 않는다.
 import * as store from './store.js';
 import { createClient, GitHubError, MSG } from './github.js';
 import { monthOf, nowIso, validateTransaction, validateSettings } from './model.js';
 import { SCHEMA_VERSION } from './version.js';
+import * as vault from './vault.js';
 
 export const VERSION_MSG = '새 버전 앱으로 저장된 데이터예요. 앱을 새로고침(업데이트)하세요';
 export const SETTINGS_ADOPTED_MSG = '공유 설정(이름·카테고리)을 불러왔어요';
+export const VAULT_LOST_MSG = 'GitHub 리포에서 암호화 정보(vault.json)가 사라졌어요. 내역 보호를 위해 동기화를 멈췄어요. GitHub 에서 vault.json 을 되돌려 주세요';
+export const VAULT_TAKEN_MSG = '다른 폰에서 먼저 암호화했어요. 방금 만든 코드는 쓸 수 없으니, 그 폰의 결혼기념일과 코드로 잠금을 풀어 주세요';
+export const VAULT_WRONG_MSG = '결혼기념일 또는 코드가 맞지 않아요';
 const formatMsg = (path) => `원격 파일 형식 오류: ${path}`;
+const decryptMsg = (path) => `암호를 풀 수 없는 파일이에요(덮어쓰지 않았어요): ${path}`;
 
 const cfg = {
   fetch: null, // 테스트용 대체 fetch (null 이면 전역 fetch)
@@ -17,6 +23,7 @@ const cfg = {
   retryDelays: [500, 1000, 2000],
   debounceMs: 2000,
   throttleMs: 30000,
+  timeoutMs: 30000, // GitHub 요청 1건의 시간 제한
   isOnline: () => typeof navigator === 'undefined' || navigator.onLine !== false,
 };
 
@@ -26,17 +33,19 @@ export function configure(patch) {
 }
 
 // ---------- 상태 / 이벤트 ----------
-// state: local(연결 안 됨) | syncing | ok | offline | error
+// state: local(연결 안 됨) | syncing | ok | offline | error | locked(암호화됐는데 맞는 키 없음)
+//        | hold(암호화를 쓰던 폰이 평문 리포에 연결됨: 사용자가 고를 때까지 올리지 않음)
 
 let running = null;
 let again = false;
 let gen = 0; // 연결 해제 시 증가 → 진행 중 동기화 결과를 버린다
-let outcome = null; // 마지막 동기화 결과: 'ok' | 'offline' | 'error' | null
+let outcome = null; // 마지막 동기화 결과: 'ok' | 'offline' | 'error' | 'locked' | 'hold' | null
+let memVault = null; // 이번 연결에서 쓰는 키의 사본: 다른 탭이 기기 저장값을 지워도 되살린다. 연결이 바뀌면 cancel() 이 버린다
 let lastStartAt = 0;
 let debounceTimer = null;
 const listeners = new Set();
 
-/** fn({ type: 'status' | 'remote' | 'notice', message? }). 반환: 구독 해제 */
+/** fn({ type: 'status' | 'remote' | 'notice' | 'vault', message? }). vault = 암호화 상태가 바뀜. 반환: 구독 해제 */
 export function onEvent(fn) {
   listeners.add(fn);
   return () => listeners.delete(fn);
@@ -55,9 +64,10 @@ export function getStatus() {
   let state;
   if (!conn) state = 'local';
   else if (running) state = 'syncing';
+  else if (st.vault === 'locked' && outcome !== 'error') state = 'locked';
   else if (!cfg.isOnline()) state = 'offline';
   else state = outcome || (st.lastError ? 'error' : 'ok');
-  return { state, pending, dirty: st.dirty.length, lastSyncAt: st.lastSyncAt, lastError: st.lastError };
+  return { state, vault: st.vault, pending, dirty: st.dirty.length, lastSyncAt: st.lastSyncAt, lastError: st.lastError };
 }
 
 // ---------- 원격 데이터 검증 (B-008) ----------
@@ -98,6 +108,7 @@ export function parseRemoteSettings(text) {
 // ---------- 동기화 본체 ----------
 
 class Aborted extends Error {}
+class Locked extends Error {}
 
 const FATAL = new Set(['auth', 'forbidden', 'notfound', 'network', 'server', 'ratelimit']);
 
@@ -118,10 +129,14 @@ async function runOnce() {
   }
   if (!cfg.isOnline()) { outcome = 'offline'; return; }
 
-  const client = createClient(conn, { fetch: cfg.fetch || undefined });
+  const client = createClient(conn, { fetch: cfg.fetch || undefined, timeoutMs: cfg.timeoutMs });
   const errors = [];
   const blockedPaths = new Set(); // 형식 오류·상위 버전: merge 도 PUT 도 하지 않음
   let remoteChanged = false;
+  let key = null; // 암호화 키(Base64). null 이면 평문 리포
+  let unsealed = null; // 키가 있을 때: 아직 암호문으로 확인하지 못한 원격 파일
+  /** 오류 처리 중의 상태 기록. 저장 실패가 원래 오류를 가리지 않게 한다 */
+  const note = (patch) => { try { store.setSyncMeta(patch); } catch (_) { /* 다음 동기화에서 다시 기록 */ } };
 
   const handleBad = (path, kind) => {
     blockedPaths.add(path);
@@ -129,8 +144,109 @@ async function runOnce() {
       store.markReadOnly();
       if (!errors.includes(VERSION_MSG)) errors.push(VERSION_MSG);
     } else {
-      errors.push(formatMsg(path));
+      errors.push(kind === 'decrypt' ? decryptMsg(path) : formatMsg(path));
     }
+  };
+
+  /** vault.json 을 직접 확인(목록은 늦게 갱신될 수 있음). 없으면 null */
+  const fetchVault = async () => {
+    const r = await client.getFile(vault.VAULT_PATH);
+    alive();
+    return r;
+  };
+
+  /** 받은 vault.json 이 내 키와 맞는지. 형식 오류·상위 버전이면 던져서 동기화를 멈춘다 */
+  const matchesVault = async (r, myKey) => {
+    const p = vault.parseVault(r.text);
+    if (p.error) throw new store.StoreError(p.error === 'version' ? VERSION_MSG : formatMsg(vault.VAULT_PATH));
+    const same = await vault.checkKey(p.vault, myKey);
+    alive();
+    return same;
+  };
+
+  /** 아직 올라가지 않은 새 vault 를 올린다. 이미 누가 만들었으면 내 키가 맞을 때만 이어 간다 */
+  const createRemoteVault = async (v, paths) => {
+    // vault 만 사라진 암호화 리포에 새 vault 를 얹으면 기존 암호문을 풀 길이 막히므로 먼저 확인
+    for (const path of paths) {
+      const r = await client.getFile(path);
+      alive();
+      const env = r && vault.readEnvelope(r.text);
+      if (!env) continue;
+      const text = env.box ? await vault.decryptFile(v.key, path, env.box) : null;
+      alive();
+      if (text === null) {
+        store.dropVault('lost');
+        memVault = null;
+        emit({ type: 'notice', message: VAULT_LOST_MSG });
+        throw new Locked();
+      }
+    }
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        store.ensureVault(v); // 코드가 기기에 남아 있을 때만 vault 를 만든다
+        const sha = await client.putFile(vault.VAULT_PATH, v.pending, null, commitMessage(vault.VAULT_PATH));
+        alive();
+        store.confirmVault(v, sha);
+        return;
+      } catch (e) {
+        if (e instanceof GitHubError && e.kind === 'forbidden') throw new GitHubError('forbidden', e.status, MSG.readonly);
+        if (!(e instanceof GitHubError) || !(e.kind === 'conflict' || e.status === 422)) throw e;
+        alive();
+        const r = await fetchVault();
+        if (r) {
+          await adoptRemoteVault(v, r);
+          return;
+        }
+        if (attempt >= cfg.retryDelays.length) throw e;
+        await cfg.sleep(cfg.retryDelays[attempt]);
+        alive();
+      }
+    }
+  };
+
+  const adoptRemoteVault = async (v, r) => {
+    if (await matchesVault(r, v.key)) {
+      store.confirmVault(v, r.sha);
+      return;
+    }
+    if (v.pending) {
+      store.dropVault('taken');
+      memVault = null;
+      emit({ type: 'notice', message: VAULT_TAKEN_MSG });
+    }
+    throw new Locked();
+  };
+
+  /** 이번 동기화에 쓸 키를 정한다. 반환: 키 | null(평문 리포). 암호화됐는데 맞는 키가 없으면 Locked */
+  const resolveKey = async (listed, paths) => {
+    let v = store.getVault();
+    if (!v && memVault) { // 다른 탭의 옛 값에 지워진 키 되살리기
+      store.ensureVault(memVault);
+      v = store.getVault();
+    }
+    memVault = v;
+    if (!v) {
+      if (listed || store.getSyncState().vault === 'locked' || store.getSyncState().vault === 'on') throw new Locked();
+      store.setVaultState('none');
+      return null;
+    }
+    if (!vault.isSupported()) throw new Locked();
+    if (listed && !v.pending && v.sha === listed.sha) {
+      store.setVaultState('on');
+      return v.key;
+    }
+    const r = await fetchVault();
+    if (r) await adoptRemoteVault(v, r);
+    else if (v.pending) await createRemoteVault(v, paths);
+    else throw new store.StoreError(VAULT_LOST_MSG);
+    memVault = store.getVault();
+    return v.key;
+  };
+
+  /** 평문을 올리기 직전 확인: 그 사이 다른 폰(또는 다른 탭)이 암호화를 시작했으면 올리지 않는다 */
+  const assertStillPlain = async () => {
+    if (await fetchVault()) throw new Locked();
+    if (store.getVault()) throw new Aborted();
   };
 
   /** 원격 파일을 받아 merge. 반환 { needsPush, sha } | null(원격 없음) | false(검증 실패) */
@@ -141,22 +257,39 @@ async function runOnce() {
       store.markRemoteMissing(path);
       return null;
     }
+    let { text } = r;
+    const env = vault.readEnvelope(text);
+    if (env) {
+      if (!key) throw new Locked(); // vault.json 을 못 봤어도 봉투가 있으면 암호화된 리포
+      if (env.error) { handleBad(path, env.error); return false; }
+      unsealed.delete(path);
+      text = await vault.decryptFile(key, path, env.box);
+      alive();
+      if (text === null) { handleBad(path, 'decrypt'); return false; }
+    }
+    const reencrypt = !!key && !env;
+    if (reencrypt) unsealed.add(path);
+    const done = (needsPush) => {
+      if (env) store.markEncrypted(path, r.sha);
+      else if (reencrypt) store.markNeedsEncryption(path);
+      return { needsPush: needsPush || reencrypt, sha: r.sha };
+    };
     if (path === store.SETTINGS_PATH) {
-      const p = parseRemoteSettings(r.text);
+      const p = parseRemoteSettings(text);
       if (p.error) { handleBad(path, p.error); return false; }
       const res = store.applyRemoteSettings(p.settings, r.sha, { force: firstSettings });
       if (res.adopted) {
         remoteChanged = true;
         if (firstSettings) emit({ type: 'notice', message: SETTINGS_ADOPTED_MSG });
       }
-      return { needsPush: res.needsPush, sha: r.sha };
+      return done(res.needsPush);
     }
     const ym = store.monthOfPath(path);
-    const p = parseRemoteMonth(r.text, ym);
+    const p = parseRemoteMonth(text, ym);
     if (p.error) { handleBad(path, p.error); return false; }
     const res = store.applyRemoteMonth(ym, p.file, r.sha);
     if (res.changed) remoteChanged = true;
-    return { needsPush: res.needsPush, sha: r.sha };
+    return done(res.needsPush);
   };
 
   /** dirty 파일 1개 PUT (충돌 시 재병합 후 재시도) */
@@ -166,12 +299,17 @@ async function runOnce() {
       const ym = store.monthOfPath(path);
       const text = path === store.SETTINGS_PATH ? store.serializeSettings() : store.serializeMonth(ym);
       try {
-        const newSha = await client.putFile(path, text, sha, commitMessage(path));
+        if (!key) await assertStillPlain();
+        const body = key ? await vault.encryptFile(key, path, text) : text;
         alive();
-        store.markPushed(path, newSha, text);
+        if (key) store.ensureVault(memVault); // 열 수 있는 키가 기기에 남아 있을 때만 암호문을 올린다
+        const newSha = await client.putFile(path, body, sha, commitMessage(path));
+        alive();
+        if (key) unsealed.delete(path);
+        store.markPushed(path, newSha, text, { encrypted: !!key }); // 비교는 평문 기준
         return;
       } catch (e) {
-        if (e instanceof Aborted) throw e;
+        if (e instanceof Aborted || e instanceof Locked) throw e;
         if (e instanceof GitHubError && e.kind === 'conflict' && attempt < cfg.retryDelays.length) {
           console.info(`[sync] ${path} PUT ${e.status} → 다시 받아 병합 (${attempt + 1}/${cfg.retryDelays.length})`);
           await cfg.sleep(cfg.retryDelays[attempt]);
@@ -203,12 +341,22 @@ async function runOnce() {
       remoteTx = (list || []).filter((x) => x.type === 'file' && store.monthOfPath(x.path));
     }
 
+    // 1-1. 암호화 여부와 키. 여기서 Locked 면 아래 pull·push 를 모두 건너뛴다
+    key = await resolveKey(
+      root.find((x) => x.path === vault.VAULT_PATH),
+      [...(settingsEntry ? [store.SETTINGS_PATH] : []), ...remoteTx.map((x) => x.path)],
+    );
+    // 키가 있으면, 암호문으로 확인한 sha 가 아닌 파일은 내용이 같아도 다시 받아 평문이면 암호문으로 옮긴다
+    const isStale = (state, f) => state.sha[f.path] !== f.sha || (!!key && state.enc[f.path] !== f.sha);
+
+    if (key) unsealed = new Set([settingsEntry, ...remoteTx].filter((f) => f && store.getSyncState().enc[f.path] !== f.sha).map((f) => f.path));
+
     // 2. pull — settings (첫 연결이면 원격 우선)
     let st = store.getSyncState();
     const firstSettings = !st.sha[store.SETTINGS_PATH];
     if (!settingsEntry) {
       store.markRemoteMissing(store.SETTINGS_PATH);
-    } else if (firstSettings || st.sha[store.SETTINGS_PATH] !== settingsEntry.sha) {
+    } else if (firstSettings || isStale(st, settingsEntry)) {
       await pull(store.SETTINGS_PATH, { firstSettings });
     }
 
@@ -217,15 +365,18 @@ async function runOnce() {
     const remotePaths = new Set(remoteTx.map((x) => x.path));
     for (const f of remoteTx) {
       if (store.isReadOnly()) break;
-      if (st.sha[f.path] !== f.sha) await pull(f.path);
+      if (isStale(st, f)) await pull(f.path);
     }
     for (const path of Object.keys(st.sha)) {
       if (store.monthOfPath(path) && !remotePaths.has(path)) store.markRemoteMissing(path);
     }
 
     // 3. push — 직렬
-    if (!store.isReadOnly()) {
+    const hold = !key && store.getSyncState().holdPlain;
+    if (!store.isReadOnly() && !hold) {
       const dirty = store.getSyncState().dirty.slice();
+      // settings 를 먼저: 옛 앱(0.4.x)은 settings.json 이 상위 버전이면 바로 멈춘다 → 평문을 더 올리지 않음
+      if (key) dirty.sort((a, b) => (b === store.SETTINGS_PATH) - (a === store.SETTINGS_PATH));
       for (const path of dirty) {
         if (blockedPaths.has(path)) continue;
         if (path !== store.SETTINGS_PATH && !store.monthOfPath(path)) continue;
@@ -243,35 +394,108 @@ async function runOnce() {
       }
     }
 
+    if (key) store.ensureVault(memVault);
+
     if (errors.length) {
       outcome = 'error';
       store.setSyncMeta({ lastError: errors.join(' / ') });
+    } else if (hold && store.getSyncState().dirty.length) {
+      outcome = 'hold';
+      store.setSyncMeta({ lastError: null });
     } else {
       outcome = 'ok';
       store.setSyncMeta({ lastSyncAt: nowIso(), lastError: null });
     }
   } catch (e) {
     if (e instanceof Aborted) return;
+    if (e instanceof Locked) {
+      outcome = 'locked';
+      try {
+        store.setVaultState('locked');
+        store.setSyncMeta({ lastError: null });
+      } catch (_) { /* 저장 실패해도 다음 동기화에서 다시 판정 */ }
+      return;
+    }
     if (e instanceof GitHubError) {
       console.info('[sync] 실패', e.kind, e.status); // 메시지·헤더·토큰 없음
       if (e.kind === 'network') {
         outcome = 'offline';
-        store.setSyncMeta({ lastError: MSG.network });
+        note({ lastError: e.message });
       } else {
         outcome = 'error';
-        store.setSyncMeta({ lastError: e.message });
+        note({ lastError: e.message });
       }
     } else if (e instanceof store.StoreError) {
       outcome = 'error';
-      store.setSyncMeta({ lastError: e.message });
+      note({ lastError: e.message });
     } else {
       console.error('[sync] 예상하지 못한 오류', e && e.name);
       outcome = 'error';
-      try { store.setSyncMeta({ lastError: '동기화 중 알 수 없는 오류가 발생했어요' }); } catch (_) { /* 무시 */ }
+      note({ lastError: '동기화 중 알 수 없는 오류가 발생했어요' });
     }
   } finally {
+    if (unsealed && myGen === gen) {
+      try { store.setPlainLeft([...unsealed].sort()); } catch (_) { /* 확인되지 않은 상태로 남는다 */ }
+    }
     if (remoteChanged && myGen === gen) emit({ type: 'remote' });
   }
+}
+
+// ---------- 암호화 켜기 · 잠금 풀기 (설정 화면에서 호출) ----------
+
+const sameConn = (a, b) => !!a && !!b && a.owner === b.owner && a.repo === b.repo && a.branch === b.branch;
+
+/** 첫 폰: 새 코드로 암호화 시작. 키를 기기에 먼저 저장한 뒤 vault.json → 내역 순서로 올린다. 실패하면 StoreError */
+export async function startVault(date, code) {
+  const conn = store.getConnection();
+  const made = await vault.createVault(date, code);
+  if (!sameConn(conn, store.getConnection()) || store.getVault() || store.getSyncState().vault !== 'none') {
+    throw new store.StoreError('그 사이 동기화 상태가 바뀌었어요. 화면을 확인하고 다시 시도해 주세요.');
+  }
+  cancel(); // 평문으로 진행 중인 동기화를 멈춘다
+  store.setVault({ date, code, key: made.key, pending: made.text });
+  memVault = store.getVault();
+  await requestSync();
+}
+
+/** 둘째 폰: 날짜·코드로 잠금 풀기. 반환: null(성공) | 오류 문구 */
+export async function unlockVault(date, codeInput) {
+  const conn = store.getConnection();
+  const code = vault.normalizeCode(codeInput);
+  if (!conn || !code || !vault.isValidDate(date)) return VAULT_WRONG_MSG;
+  let r;
+  try {
+    r = await createClient(conn, { fetch: cfg.fetch || undefined, timeoutMs: cfg.timeoutMs }).getFile(vault.VAULT_PATH);
+  } catch (e) {
+    return e instanceof GitHubError ? e.message : MSG.other;
+  }
+  if (!r) return VAULT_LOST_MSG;
+  const p = vault.parseVault(r.text);
+  if (p.error) return p.error === 'version' ? VERSION_MSG : formatMsg(vault.VAULT_PATH);
+  const key = await vault.unlock(p.vault, date, code);
+  if (!key) return VAULT_WRONG_MSG;
+  if (!sameConn(conn, store.getConnection())) return '그 사이 연결이 바뀌었어요. 다시 시도해 주세요';
+  cancel();
+  store.setVault({ date, code, key, sha: r.sha });
+  memVault = store.getVault();
+  requestSync();
+  return null;
+}
+
+let vaultSig = '';
+function vaultSignature() {
+  const v = store.getVault();
+  const s = store.getSyncState();
+  // 마무리 중에는 남은 파일 수와 멈춘 이유가 바뀌어도 화면을 갱신한다
+  const progress = v && !store.isSealed() ? `${s.plainLeft ? s.plainLeft.length : '?'}|${outcome}|${s.lastError}` : '';
+  return `${s.vault}|${!!v}|${!!(v && v.pending)}|${s.codeDropped}|${outcome === 'hold'}|${progress}`;
+}
+/** 암호화 상태가 바뀌었으면 화면에 알린다 */
+function notifyVault() {
+  const sig = vaultSignature();
+  if (sig === vaultSig) return;
+  vaultSig = sig;
+  emit({ type: 'vault' });
 }
 
 /**
@@ -298,6 +522,7 @@ export function requestSync() {
         lastStartAt = Date.now();
         emit({ type: 'status' });
         await runOnce();
+        notifyVault();
       } while (again && store.getConnection());
     } finally {
       running = null;
@@ -318,6 +543,7 @@ export function scheduleSync() {
 /** 연결 해제 등: 진행 중 동기화 결과를 버리고 예약 취소 */
 export function cancel() {
   gen += 1;
+  memVault = null;
   again = false;
   outcome = null;
   clearTimeout(debounceTimer);
@@ -330,6 +556,7 @@ let started = false;
 export function start() {
   if (started) return;
   started = true;
+  vaultSig = vaultSignature();
   store.onLocalChange(() => scheduleSync());
   window.addEventListener('online', () => { requestSync(); });
   window.addEventListener('offline', () => emit({ type: 'status' }));

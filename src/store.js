@@ -315,7 +315,12 @@ export function updateMemberNames(names) {
 
 // ---------- device (기기 전용, 동기화 안 함) ----------
 
+/**
+ * 항상 localStorage 의 최신 값을 읽는다. device 는 통째로 다시 쓰므로, 캐시를 쓰면 다른 탭이 방금 저장한
+ * 암호화 키·토큰을 옛 값으로 덮어쓸 수 있다(Sprint 4 리뷰 🟡-1).
+ */
 export function getDevice() {
+  if (!blocked.has(KEY_DEVICE)) cache.delete(KEY_DEVICE);
   const d = clone(readJson(KEY_DEVICE));
   return d && typeof d === 'object' ? d : { me: null };
 }
@@ -728,6 +733,9 @@ export function monthOfPath(path) {
   return m && isValidMonth(m[1]) ? m[1] : null;
 }
 
+// 이 리포의 암호화 상태: 'none'(vault 없음 확인) | 'locked'(암호화됐는데 맞는 키 없음) | 'on'(풀림). null = 아직 모름
+const VAULT_STATES = ['none', 'locked', 'on'];
+
 function normSync(sync) {
   const s = isPlainObject(sync) ? sync : {};
   return {
@@ -736,6 +744,11 @@ function normSync(sync) {
     sha: isPlainObject(s.sha) ? s.sha : {},
     dirty: Array.isArray(s.dirty) ? s.dirty.filter((p) => typeof p === 'string') : [],
     pending: isPlainObject(s.pending) ? s.pending : {},
+    enc: isPlainObject(s.enc) ? s.enc : {},
+    vault: VAULT_STATES.includes(s.vault) ? s.vault : null,
+    plainLeft: Array.isArray(s.plainLeft) ? s.plainLeft.filter((p) => typeof p === 'string') : null,
+    holdPlain: s.holdPlain === true,
+    codeDropped: typeof s.codeDropped === 'string' ? s.codeDropped : null,
   };
 }
 
@@ -805,17 +818,142 @@ export function connect({ owner, repo, branch, token }) {
       const list = getTransactions(ym, { includeDeleted: true });
       if (list.length) addDirty(sync, txPath(ym), list.map((t) => t.id));
     }
+    sync.holdPlain = d.vaultUsed === true; // 암호화를 쓰던 폰: 새 리포에 평문을 말없이 올리지 않는다
     d.sync = sync;
+    delete d.vault; // 키는 리포마다 다르다
   }
   writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
 }
 
-/** 연결 해제: github·sync(토큰 포함) 삭제. 로컬 거래·설정은 그대로 */
+/** 연결 해제: github·sync·vault(토큰·암호화 키 포함) 삭제. 로컬 거래·설정은 그대로 */
 export function disconnect() {
   const d = getDevice();
   delete d.github;
   delete d.sync;
+  delete d.vault;
   writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
+}
+
+// ---------- 암호화 키 (device.vault, Sprint 4) ----------
+// device 는 SECRET_KEYS 라 날짜·코드·키가 백업·격리·로그에 들어가지 않는다. 데이터 리포에도 올리지 않는다.
+
+const repoName = (g) => `${g.owner}/${g.repo}`;
+
+/**
+ * 지금 연결된 리포의 { repo, date, code, key, sha, pending } — 없으면 null.
+ * sha: 이 키로 확인한 vault.json 의 sha. pending: 아직 올라간 것을 확인하지 못한 vault.json 내용(최초 생성 중)
+ */
+export function getVault() {
+  const { vault: v } = getDevice();
+  const conn = getConnection();
+  if (!conn || !isPlainObject(v) || v.repo !== repoName(conn) || typeof v.key !== 'string' || !v.key) return null;
+  return {
+    repo: v.repo,
+    date: String(v.date || ''),
+    code: String(v.code || ''),
+    key: v.key,
+    sha: typeof v.sha === 'string' ? v.sha : null,
+    pending: typeof v.pending === 'string' ? v.pending : null,
+  };
+}
+
+/** 키 저장. 만들 때는 pending(올릴 내용), 잠금을 풀 때는 sha(확인한 vault.json) 를 함께 준다 */
+export function setVault({ date, code, key, sha = null, pending = null }) {
+  const conn = getConnection();
+  if (!conn) throw new StoreError('동기화 연결을 먼저 해 주세요.');
+  writeDevice((d) => {
+    d.vault = { repo: repoName(conn), date, code, key, sha, pending };
+    d.vaultUsed = true;
+    d.sync.codeDropped = null;
+    d.sync.plainLeft = null;
+    if (sha) d.sync.vault = 'on';
+  });
+  assertSaved(key);
+}
+
+const KEY_LOST_MSG = '암호화 코드를 이 기기에 저장하지 못해 암호화를 멈췄어요. 코드를 적어 둔 뒤 다시 시도해 주세요';
+function assertSaved(key) {
+  const now = getVault();
+  if (!now || now.key !== key) throw new StoreError(KEY_LOST_MSG);
+}
+
+/** d.vault 를 v 로 되돌려도 되는지. 연결이 바뀌었거나 다른 키가 저장돼 있으면 멈춘다 */
+function assertRestorable(d, v) {
+  if (!isPlainObject(d.github) || repoName(d.github) !== v.repo) throw new StoreError(KEY_LOST_MSG);
+  if (isPlainObject(d.vault) && d.vault.key !== v.key) throw new StoreError(KEY_LOST_MSG);
+}
+
+/** 쓰고 있는 키가 기기에 남아 있는지 확인하고, 다른 탭이 지웠으면 다시 저장한다. 못 하면 StoreError */
+export function ensureVault(v) {
+  const now = getVault();
+  if (now && now.key === v.key) return;
+  writeDevice((d) => {
+    assertRestorable(d, v);
+    d.vault = { ...v };
+    d.vaultUsed = true;
+  });
+  assertSaved(v.key);
+}
+
+/** 원격 vault.json 이 이 키(v)와 맞음을 확인. 기기에 키가 없으면 다시 저장하고, 못 하면 StoreError(내역 암호화 전에 멈춤) */
+export function confirmVault(v, sha) {
+  writeDevice((d) => {
+    assertRestorable(d, v);
+    d.vault = { ...v, sha, pending: null };
+    d.vaultUsed = true;
+    d.sync.vault = 'on';
+  });
+  assertSaved(v.key);
+}
+
+/** 만들던 키 버리기. reason: 'taken'(다른 폰이 먼저 암호화함) | 'lost'(vault 만 사라진 리포). 잠금을 풀 때까지 화면에 안내 */
+export function dropVault(reason) {
+  writeDevice((d) => {
+    delete d.vault;
+    d.sync.codeDropped = reason;
+  });
+}
+
+/** 아직 암호문으로 확인하지 못한 원격 파일 경로 목록 */
+export function setPlainLeft(paths) {
+  if (JSON.stringify(getSyncState().plainLeft) === JSON.stringify(paths)) return;
+  writeDevice((d) => { d.sync.plainLeft = paths; });
+}
+
+/** 원격 파일이 전부 암호문임을 확인했는지 */
+export function isSealed() {
+  const v = getVault();
+  const s = getSyncState();
+  return !!v && !v.pending && s.vault === 'on' && !!s.plainLeft && s.plainLeft.length === 0;
+}
+
+/** 사용자가 암호화 없이 올리기를 직접 고름 */
+export function allowPlain() {
+  writeDevice((d) => { d.sync.holdPlain = false; });
+}
+
+export function setVaultState(state) {
+  if (normSync(getDevice().sync).vault === state) return;
+  writeDevice((d) => { d.sync.vault = state; });
+}
+
+/** 원격이 암호문임을 확인한 sha 기록. 이 값이 목록의 sha 와 다르면 다시 받아 확인한다 */
+export function markEncrypted(path, sha) {
+  writeDevice((d) => { d.sync.enc[path] = sha; });
+}
+
+/** 원격이 아직 평문 → 내용이 같아도 암호문으로 다시 올릴 대상 (대기 건수에는 더하지 않음) */
+export function markNeedsEncryption(path) {
+  writeDevice((d) => { addDirty(d.sync, path, []); });
+}
+
+const VAULT_LATER_MS = 7 * 24 * 60 * 60 * 1000;
+export function snoozeVaultOffer() {
+  writeDevice((d) => { d.vaultLaterAt = nowIso(); });
+}
+export function isVaultOfferSnoozed(now = Date.now()) {
+  const past = now - Date.parse(getDevice().vaultLaterAt);
+  return past >= 0 && past < VAULT_LATER_MS;
 }
 
 export function setSyncMeta(patch) {
@@ -901,9 +1039,10 @@ export function markRemoteMissing(path) {
  * PUT 성공. sentText 와 지금 로컬 내용이 같으면 dirty·pending 해제.
  * (전송 중 사용자가 또 고쳤으면 dirty 유지 → 다음 동기화에서 다시 push)
  */
-export function markPushed(path, sha, sentText) {
+export function markPushed(path, sha, sentText, { encrypted = false } = {}) {
   writeDevice((d) => {
     d.sync.sha[path] = sha;
+    if (encrypted) d.sync.enc[path] = sha;
     const ym = monthOfPath(path);
     const now = path === SETTINGS_PATH ? serializeSettings() : serializeMonth(ym);
     if (now === sentText) {

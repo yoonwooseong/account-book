@@ -362,7 +362,7 @@ input[type="date"].input { display: block; min-width: 0; }
 .sync-info .kv dd { text-align: right; min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
 .text-danger { color: var(--danger); }
 .help { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 6px; }
-.help summary { min-height: 44px; display: flex; align-items: center; font-size: 14px; font-weight: 600; color: var(--brand-dark); cursor: pointer; }
+.help > summary { min-height: 44px; display: flex; align-items: center; font-size: 14px; font-weight: 600; color: var(--brand-dark); cursor: pointer; }
 .help-list { padding-left: 20px; font-size: 14px; line-height: 1.55; display: flex; flex-direction: column; gap: 8px; }
 .help-list a { color: var(--brand-dark); }
 
@@ -469,3 +469,38 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .ai-mode { flex-wrap: wrap; }
 .ai-sub { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
 .ai-sub-title { font-size: 15px; font-weight: 700; margin: 0 0 6px; }
+
+/* ---------- 내역 암호화 (B-039) ---------- */
+.vault-banner {
+  display: flex; align-items: stretch; width: 100%; margin-bottom: 12px; border: 0; border-radius: 12px; overflow: hidden;
+  background: #e6f3eb; color: #24593b; font-size: 15px; font-weight: 600;
+}
+.vault-banner-locked { min-height: 48px; padding: 10px 14px; background: #fff4d6; color: #6b5200; text-align: left; align-items: center; word-break: keep-all; }
+.vault-banner-main { flex: 1; min-height: 48px; padding: 0 14px; border: 0; background: transparent; text-align: left; font-weight: 600; }
+.vault-banner-later { min-height: 48px; padding: 0 14px; border: 0; background: transparent; font-size: 14px; white-space: nowrap; }
+#vault .small { margin-bottom: 10px; word-break: keep-all; }
+.vault-lead { font-weight: 700; margin-bottom: 6px; word-break: keep-all; }
+.vault-warn { margin: 0 0 12px; font-size: 14px; font-weight: 600; color: var(--danger); word-break: keep-all; }
+.vault-code {
+  margin: 0 0 10px; padding: 14px 8px; border-radius: 12px; background: #f6f8f7; text-align: center; white-space: nowrap;
+  font-family: ui-monospace, Menlo, monospace; font-size: 20px; font-weight: 700; -webkit-user-select: all; user-select: all;
+}
+.vault-back { margin-top: 8px; }
+.vault-old { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
+
+/* ---------- 설정 화면 접기 (B-040) ---------- */
+.fold { padding: 0; scroll-margin-top: calc(var(--sat) + 12px); }
+.fold > .fold-head {
+  display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 0 14px; cursor: pointer; list-style: none;
+  border-radius: var(--radius); -webkit-user-select: none; user-select: none;
+}
+.fold > .fold-head::-webkit-details-marker { display: none; }
+.fold > .fold-head:focus-visible { outline: 2px solid var(--brand-dark); outline-offset: -2px; }
+.fold > .fold-head::after {
+  content: ""; flex: none; width: 8px; height: 8px; margin: -4px 2px 0 0; border: solid var(--muted); border-width: 0 2px 2px 0; transform: rotate(45deg);
+}
+.fold[open] > .fold-head::after { margin-top: 4px; transform: rotate(-135deg); }
+.fold-title { flex: none; font-size: 15px; font-weight: 700; }
+.fold-status { flex: 1; min-width: 0; text-align: right; font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fold-status.fold-warn { color: var(--danger); font-weight: 600; }
+.fold-body { padding: 6px 14px 14px; }

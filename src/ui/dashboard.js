@@ -1,6 +1,7 @@
 // SC-1 월간 대시보드 (B-004)
 import { h, monthPicker } from './dom.js';
 import { syncBadge } from './syncstatus.js';
+import { vaultBanner } from './vaultpanel.js';
 import { summarize, formatWon, formatPct, MEMBERS } from '../model.js';
 
 function card(label, amount, cls, sub) {
@@ -37,6 +38,7 @@ export function renderDashboard(ctx, root) {
   root.append(
     h('header', { class: 'topbar' }, monthPicker(ctx)),
     syncBadge(ctx),
+    vaultBanner(ctx) || '',
     h('div', { class: 'stats' },
       card('수입', s.income, 'stat-income'),
       card('지출', s.expense, 'stat-expense'),

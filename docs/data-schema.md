@@ -1,4 +1,4 @@
-# 데이터 스키마 — schemaVersion 1
+# 데이터 스키마 — schemaVersion 1 (암호화 봉투는 2, §11)
 
 - 작성: 기획(planner) · 2026-12-20
 - 규칙: 스키마 변경 시 이 문서를 함께 수정하고 `schemaVersion` 을 올린다(CLAUDE.md). 앱은 자기보다 **높은** schemaVersion 파일을 만나면 쓰기를 중단하고 "앱을 새로고침(업데이트)하세요" 안내.
@@ -11,6 +11,7 @@
 | `settings.json` | `ab:v1:settings` | 멤버, 카테고리, 예산 (가구 공통) |
 | `transactions/YYYY-MM.json` | `ab:v1:tx:YYYY-MM` | 해당 월 거래 (거래 `date` 의 앞 7자리 = 파일 월) |
 | `inbox/<YYYYMMDDTHHmmss>-<rand4>.json` | — | 단축어 자동 수집 원문 (Sprint 4~) |
+| `vault.json` | — | 암호화 정보. 있으면 이 리포의 settings·월 파일은 암호화 봉투 (§11) |
 | (기기 전용, 동기화 안 함) | `ab:v1:device` | 이 기기 사용자, GitHub 연결 정보·토큰, 동기화 상태(sha, dirty) |
 | (기기 전용, 동기화 안 함) | `ab:v1:corrupt:<원래 키에서 ab:v1: 를 뺀 값>:<ISO 시각>` | 손상 데이터 격리 보관 (§10) |
 
@@ -281,7 +282,8 @@ merge(local, remote):
 - `sync.pending` (Sprint 2 추가): 경로별로 마지막 push 이후 바뀐 거래 id 목록. "대기 N건" = 모든 dirty 경로의 id 수 합. `settings.json` 변경은 `["settings"]` 1건으로 센다. push 성공 시 해당 경로 항목 삭제.
 - `sync.lastError`: 마지막 동기화 오류(한국어 문구, 토큰·요청 헤더 없음). 성공하면 `null`.
 - 기기 전용 정보만 바뀌었으므로 `schemaVersion` 은 1 그대로. 이전 버전 device 에 `sync` 가 없거나 필드가 빠져 있으면 빈 값으로 보정한다(마이그레이션 불필요).
-- **연결 해제** 시 `github`, `sync` 를 통째로 지운다(로컬 거래·설정은 유지).
+- `vault`, `sync.enc`, `sync.vault`, `vaultLaterAt` (Sprint 4): §11.
+- **연결 해제** 시 `github`, `sync`, `vault` 를 통째로 지운다(로컬 거래·설정은 유지).
 - `ai` (Sprint 3, B-030 · 선택 기능): `enabled`(boolean, 기본 false), `apiKey`(사용자 본인 Claude API 키, 없으면 필드 없음), `model`(`claude-haiku-5-5` 기본 \| `claude-sonnet-5-5`, 그 밖의 값은 기본값으로 보정), `consentAt`(처음 켤 때 전송 동의 시각 ISO, 없으면 null).
   - `apiKey` 는 GitHub 토큰과 같은 규칙: device(`SECRET_KEYS`) 에만 있으므로 백업·데이터 리포·격리본·로그·URL·오류 메시지에 들어가지 않는다. `x-api-key` 헤더로 `https://api.anthropic.com` 요청에만 붙는다. 연결 해제(GitHub)와 무관하게 유지되고, "키 삭제" 시 `apiKey` 제거 + `enabled:false`.
   - device 가 손상되면 §10 규칙대로 키도 버려진다(다시 입력). 기기 전용이라 **schemaVersion 1 유지**.
@@ -326,6 +328,35 @@ merge(local, remote):
 - 월 파일·settings 를 격리하면 같은 배치로 `device.sync.sha[해당 경로]` 를 지운다 → 다음 동기화가 원격을 먼저 받아 merge 한 뒤 push(빈 로컬이 원격을 덮어쓰지 않게). 시작 시 모든 월 키를 한 번 검사한다.
 - 앱은 시작 시 배너, 설정 > 백업에 "손상 데이터 N건 보관 중"을 표시한다.
 - 동기화 대상 아님(기기 전용). 기존 파일 구조는 바뀌지 않으므로(키 추가·백업 선택 필드 추가만) `schemaVersion` 은 1 유지.
+
+## 11. 내역 암호화 (Sprint 4, B-039 · v0.5.0)
+코드: `src/vault.js`(암호), `src/sync.js`(규칙), `src/ui/vaultpanel.js`(화면). 아래 값은 모두 가상.
+
+`vault.json` (리포 루트. 이 파일이 있으면 암호화된 리포):
+```json
+{ "schemaVersion": 2,
+  "kdf": { "name": "PBKDF2", "hash": "SHA-256", "iterations": 600000, "salt": "<Base64 16바이트>" },
+  "check": { "iv": "<Base64 12바이트>", "data": "<Base64>" } }
+```
+봉투 (`settings.json`, `transactions/YYYY-MM.json`):
+```json
+{ "schemaVersion": 2, "enc": "AES-GCM", "iv": "<Base64 12바이트>", "data": "<Base64, 태그 포함>" }
+```
+- 키 = PBKDF2-SHA256(`YYYY-MM-DD|코드 16자(하이픈 없음, 대문자)`, salt, iterations) → AES-256-GCM. `iterations` 는 600,000~5,000,000 만 받는다.
+- `check` 는 고정 문구를 AAD `vault.json` 으로 암호화한 값. 봉투는 쓸 때마다 새 IV, AAD = 파일 경로(다른 달 파일로 바꿔치기하면 풀리지 않음).
+- 봉투를 풀면 §3·§6 형식 그대로이고 안쪽 `schemaVersion` 은 1. localStorage 와 백업 파일은 평문 그대로다.
+- 이전: 별도 변환 없음. vault 를 만든 폰이 평문 파일을 받아 병합한 뒤 봉투로 다시 올린다(`settings.json` 먼저). 0.4.x 앱은 봉투의 `schemaVersion: 2` 를 보고 저장을 멈춘다.
+- 암호화 후에도 보이는 것: 파일 이름(월), 대략의 크기, 저장 시각, 커밋 메시지의 사용자(husband/wife), 암호화 전 커밋의 평문.
+
+기기 전용(`ab:v1:device`, 백업·격리·로그 제외):
+- `vault`: `{ repo, date, code, key, sha, pending }`. `key` = 파생 키(Base64). `sha` = 이 키로 확인한 vault.json 의 sha. `pending` = 원격에 올라간 것을 아직 확인하지 못한 vault.json 내용(최초 생성 중단분, 확인되면 null). 연결 해제·리포(브랜치) 변경 시 삭제.
+- `sync.vault`: `"none"`(vault 없음 확인) \| `"locked"` \| `"on"` \| null(모름). `locked`/`on` 이었던 연결은 vault.json 이 사라져도 평문으로 돌아가지 않는다.
+- `sync.enc`: 경로별로 봉투임을 확인한 blob sha. 목록의 sha 와 다르면 다시 받고, 평문이면 봉투로 다시 올린다.
+- `sync.plainLeft`: 아직 암호문으로 확인하지 못한 원격 파일 경로. `[]` 일 때만 화면에 "암호화됨", null 이면 미확인("마무리 중").
+- `sync.codeDropped`: 만들던 코드를 버린 이유(`"taken"` \| `"lost"`). 잠금을 풀 때까지 안내.
+- `vaultUsed`: 이 폰에서 암호화를 쓴 적 있음(연결 해제 후에도 유지). 이 값이 있는 폰이 다른 리포에 연결하면 `sync.holdPlain: true` 가 되어, 암호화를 시작하거나 "암호화 없이 올리기"를 고를 때까지 평문을 올리지 않는다(받기는 한다).
+- device 는 쓰기 직전에 항상 localStorage 에서 다시 읽는다. 다른 탭이 옛 값으로 키를 지우면 동기화 중인 탭이 되살리고, 못 하면 암호문을 올리지 않는다.
+- `vaultLaterAt`: 배너 "나중에" 를 누른 시각(7일 숨김).
 
 ## 사용자 확인 필요
 1. **환불/취소 처리** — v1은 금액을 양수만 허용합니다. 환불은 원거래를 수정/삭제하거나, 수입 "기타수입"으로 기록하는 방식을 가정했습니다. 괜찮을까요? *기본값: 원거래 수정·삭제 권장*

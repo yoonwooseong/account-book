@@ -3,7 +3,33 @@ import { h } from './dom.js';
 import { MEMBERS, DEVICE_USERS, MEMBER_NAME_MAX, charCount, todayLocal } from '../model.js';
 import { APP_VERSION, SPRINT } from '../version.js';
 import { syncPanel, refreshSyncInfo } from './syncsettings.js';
-import { aiPanel } from './aisettings.js';
+import { syncSummary } from './syncstatus.js';
+import { foldPanel, resetFolds, openFold, setFoldStatus, keepInput, setSaved } from './fold.js';
+import { vaultPanel, vaultSummary, hasUnusedCode } from './vaultpanel.js';
+import { aiPanel, aiSummary } from './aisettings.js';
+
+/** 설정 탭에 들어올 때: 모두 접고, 조치가 필요한 칸만 펼친다 */
+export function enterSettings(ctx) {
+  resetFolds();
+  const st = ctx.sync.getStatus();
+  if (vaultNeedsUnlock(ctx.store)) { openFold('vault'); return; } // 동기화 오류가 겹쳐도 잠금 해제가 먼저
+  if (hasUnusedCode(ctx) || st.state === 'hold') openFold('vault');
+  if (st.state === 'local' || st.state === 'error') openFold('sync');
+}
+
+export function vaultNeedsUnlock(store) {
+  const v = store.getVault();
+  return !!store.getConnection() && store.getSyncState().vault === 'locked' && !(v && v.pending);
+}
+
+/** 화면을 다시 그리지 않고 제목 줄 상태만 갱신 */
+export function refreshSettingsStatus(ctx) {
+  setFoldStatus('sync', syncSummary(ctx.sync.getStatus()));
+  setFoldStatus('vault', vaultSummary(ctx.store));
+  setFoldStatus('ai', aiSummary(ctx.store));
+}
+
+const nameSummary = (settings) => ({ text: DEVICE_USERS.map((m) => settings.members[m].name).join(' · ') });
 
 export function renderSettings(ctx, root) {
   const { store } = ctx;
@@ -15,11 +41,11 @@ export function renderSettings(ctx, root) {
     DEVICE_USERS.map((m) => {
       const on = device.me === m;
       return h('button', {
-        type: 'button', role: 'radio', class: `seg-btn${on ? ' active' : ''}`, 'aria-checked': on ? 'true' : 'false',
+        type: 'button', role: 'radio', 'data-me': m, class: `seg-btn${on ? ' active' : ''}`, 'aria-checked': on ? 'true' : 'false',
         style: on ? { background: settings.members[m].color, borderColor: settings.members[m].color } : null,
         onclick: () => {
           if (ctx.safely(() => store.setMe(m))) {
-            ctx.toast(`이 기기 사용자: ${settings.members[m].name}`);
+            ctx.toast(`이 기기 사용자: ${store.getSettings().members[m].name}`);
             ctx.render();
           }
         },
@@ -31,11 +57,11 @@ export function renderSettings(ctx, root) {
   const nameFields = MEMBERS.map((m) => {
     const id = `name-${m}`;
     const err = h('p', { class: 'field-error', 'aria-live': 'polite' });
-    const input = h('input', {
+    const input = keepInput(h('input', {
       // maxlength 는 이모지(2~4 코드 단위)를 허용하려고 여유 있게, 실제 제한은 글자 수 검증
       id, class: 'input', type: 'text', maxlength: String(MEMBER_NAME_MAX * 2), value: settings.members[m].name,
       autocomplete: 'off', enterkeyhint: 'done',
-    });
+    }));
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); input.blur(); } });
     input.addEventListener('change', () => {
       const v = input.value.trim();
@@ -47,8 +73,12 @@ export function renderSettings(ctx, root) {
       err.textContent = '';
       if (v === store.getSettings().members[m].name) return;
       if (ctx.safely(() => store.updateMemberNames({ [m]: v }))) {
+        // 전체를 다시 그리면 이어서 누른 제목의 탭이 사라지므로 바뀐 글자만 고친다
+        setSaved(input, v);
+        setFoldStatus('names', nameSummary(store.getSettings()));
+        const meBtn = document.querySelector(`[data-me="${m}"]`);
+        if (meBtn) meBtn.textContent = v;
         ctx.toast('이름을 바꿨어요');
-        ctx.render();
       }
     });
     return h('div', { class: 'name-field' },
@@ -75,15 +105,16 @@ export function renderSettings(ctx, root) {
       h('p', { class: 'muted small' }, '새 거래의 기본 사용자와 입력자 기록에 쓰여요.'),
       meSeg,
     ),
-    h('section', { class: 'panel' },
-      h('h2', { class: 'panel-title' }, '표시 이름'),
+    foldPanel('names', '표시 이름', nameSummary(settings),
       h('p', { class: 'muted small' }, `1~${MEMBER_NAME_MAX}자. 바꿔도 기존 내역은 그대로 유지돼요.`),
       nameFields,
     ),
     syncPanel(ctx),
+    vaultPanel(ctx) || '',
     aiPanel(ctx),
-    h('section', { class: 'panel' },
-      h('h2', { class: 'panel-title' }, '백업'),
+    foldPanel('backup', '백업', corruptCount > 0
+      ? { text: `손상 데이터 ${corruptCount}건`, warn: true }
+      : { text: `거래 ${txCount.toLocaleString('ko-KR')}건` },
       h('p', { class: 'muted small' }, store.getConnection()
         ? `이 기기: 거래 ${txCount.toLocaleString('ko-KR')}건 · ${months.length}개월. GitHub 와 동기화 중이지만, 가끔 백업 파일도 만들어 두면 안심이에요.`
         : `지금은 이 기기에만 저장돼요 (거래 ${txCount.toLocaleString('ko-KR')}건 · ${months.length}개월). 아이폰은 저장소가 지워질 수 있으니 가끔 백업해 두세요.`),

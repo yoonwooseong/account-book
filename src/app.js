@@ -5,11 +5,12 @@ import { currentMonth } from './model.js';
 import { clear, toast } from './ui/dom.js';
 import { renderDashboard } from './ui/dashboard.js';
 import { renderList } from './ui/list.js';
-import { renderSettings } from './ui/settings.js';
+import { renderSettings, enterSettings, refreshSettingsStatus, vaultNeedsUnlock } from './ui/settings.js';
 import { renderImport, confirmLeaveImport, hasPendingReview, openCamera } from './ui/importview.js';
 import { openEntry, closeEntry, isEntryOpen, onEntryClosed } from './ui/entry.js';
 import { refreshSyncBadges } from './ui/syncstatus.js';
 import { refreshSyncInfo } from './ui/syncsettings.js';
+import { capture, openFold, resetFolds } from './ui/fold.js';
 import { showOnboarding } from './ui/onboarding.js';
 import { APP_VERSION } from './version.js';
 
@@ -28,17 +29,11 @@ const ctx = {
   toast,
   render,
   /** 상태 표시 탭 → 설정 > 동기화 */
-  openSyncSettings() {
-    if (!setTab('settings')) return;
-    const el = document.getElementById('sync');
-    if (el) el.scrollIntoView({ block: 'start' });
-  },
-  /** 불러오기 > 설정에서 켜기 → 설정 > AI 사진 인식 */
-  openAiSettings() {
-    if (!setTab('settings')) return;
-    const el = document.getElementById('ai');
-    if (el) el.scrollIntoView({ block: 'start' });
-  },
+  openSyncSettings: () => showPanel('sync'),
+  /** 암호화 배너·잠김 표시 탭 → 설정 > 내역 암호화 */
+  openVault: () => showPanel('vault'),
+  /** 불러오기 > 설정 열기 → 설정 > 사진 자동 인식 */
+  openAiSettings: () => showPanel('ai'),
   /** 입력 시트의 "여러 건 한 번에 등록 →" */
   goImport() {
     setTab('import');
@@ -70,26 +65,61 @@ const ctx = {
   },
 };
 
+/** 설정으로 가서 그 칸을 펼치고 제목이 보이게 이동 */
+function showPanel(id) {
+  if (!setTab('settings')) return;
+  openFold(id);
+  const el = document.getElementById(id);
+  if (!el) return;
+  const banner = document.getElementById('banner'); // 위에 붙어 있는 배너에 제목이 가리지 않게
+  el.style.scrollMarginTop = banner.hidden ? '' : `${banner.offsetHeight + 12}px`;
+  el.scrollIntoView({ block: 'start' });
+}
+
 let deferredRender = false;
+let pointerDown = false;
+let idleTimer = null;
+
+/** 입력칸을 벗어난 뒤 잠시 기다렸다 그림: 누르던 버튼의 탭이 무시되거나 옮겨 간 칸의 포커스가 풀리지 않게 */
+function renderSoon() {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    if (!deferredRender) return;
+    if (pointerDown) renderSoon();
+    else renderWhenIdle();
+  }, 300);
+}
+
+function bindIdleRender() {
+  const up = () => { pointerDown = false; };
+  document.addEventListener('pointerdown', () => { pointerDown = true; }, true);
+  document.addEventListener('pointerup', up, true);
+  document.addEventListener('pointercancel', up, true);
+  document.getElementById('view').addEventListener('focusout', () => { if (deferredRender) renderSoon(); });
+}
+
 /** 입력 시트가 열려 있거나 설정 입력 중이면 끝난 뒤에 다시 그림 (입력값 보존) */
 function renderWhenIdle() {
   if (isEntryOpen()) { deferredRender = true; return; }
   const a = document.activeElement;
   if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT') && document.getElementById('view').contains(a)) {
-    deferredRender = true;
-    a.addEventListener('blur', () => {
-      setTimeout(() => {
-        if (deferredRender && !isEntryOpen()) { deferredRender = false; render(); }
-      }, 0);
-    }, { once: true });
+    deferredRender = true; // focusout → renderSoon
     return;
   }
   deferredRender = false;
   render();
 }
 
+let renderedTab = null;
+let wasLocked = false;
+
 function render() {
   const view = document.getElementById('view');
+  const keep = state.tab === 'settings' && renderedTab === 'settings';
+  const scrollY = keep ? window.scrollY : 0;
+  const focused = keep && document.activeElement.matches('#view summary') ? document.activeElement.parentElement.dataset.fold : null;
+  if (keep) capture(view);
+  renderedTab = state.tab;
   clear(view);
   view.className = `view view-${state.tab}`;
   try {
@@ -97,6 +127,11 @@ function render() {
   } catch (e) {
     console.error(e);
     view.append(document.createTextNode('화면을 그리는 중 오류가 발생했어요. 새로고침해 주세요.'));
+  }
+  if (keep) {
+    window.scrollTo(0, scrollY);
+    const el = focused && view.querySelector(`[data-fold="${focused}"] > summary`);
+    if (el) el.focus({ preventScroll: true });
   }
   for (const btn of document.querySelectorAll('.tabbar [data-tab]')) {
     const on = btn.dataset.tab === state.tab;
@@ -111,7 +146,12 @@ function setTab(tab) {
   if (state.tab === 'import' && tab !== 'import' && !confirmLeaveImport()) return false;
   closeEntry();
   if (state.tab !== tab) {
+    if (state.tab === 'settings') resetFolds();
     state.tab = tab;
+    if (tab === 'settings') {
+      enterSettings(ctx);
+      wasLocked = vaultNeedsUnlock(store);
+    }
     window.scrollTo(0, 0);
   }
   render();
@@ -151,7 +191,7 @@ function updateBanner() {
 function bannerLines(res) {
   const lines = [];
   if (res.readOnly) lines.push('새 버전 앱에서 저장한 데이터가 있어요. 앱을 새로고침(업데이트)해 주세요. 그 전까지 저장이 중단됩니다.');
-  if (res.corrupt > 0) lines.push(`손상된 저장 데이터 ${res.corrupt}건을 따로 보관했어요. 설정 → 백업 내보내기로 저장해 두세요(원본이 백업에 함께 담겨요).`);
+  if (res.corrupt > 0) lines.push(`손상된 저장 데이터 ${res.corrupt}건을 따로 보관했어요. 설정 → 백업 → 백업 내보내기로 저장해 두세요(원본이 백업에 함께 담겨요).`);
   return lines;
 }
 
@@ -259,12 +299,13 @@ function registerServiceWorker() {
 function boot() {
   const res = store.init();
   if (res.error) toast(res.error.message, { type: 'error', duration: 5000 });
-  else if (res.deviceReset) toast('이 기기 설정이 손상되어 초기화했어요. 동기화를 쓰려면 설정 → 동기화에서 다시 연결해 주세요.', { type: 'error', duration: 5000 });
+  else if (res.deviceReset) toast('이 기기 설정이 손상되어 초기화했어요. 동기화를 쓰려면 설정 → 동기화에서 다시 연결해 주세요. 내역을 암호화했다면 결혼기념일과 코드도 다시 입력해야 해요.', { type: 'error', duration: 7000 });
   bannerState.corrupt = res.corrupt;
   updateBanner();
   requestPersist();
 
   bindTabbar();
+  bindIdleRender();
   render();
 
   // 다른 탭/창에서 데이터가 바뀌면 다시 그림
@@ -272,6 +313,7 @@ function boot() {
     if (e.key && !e.key.startsWith('ab:v1:')) return;
     store.invalidate();
     store.recheckReadOnly(); // Sprint 1 리뷰 🟢-3
+    if (!store.getConnection()) sync.cancel(); // 다른 탭에서 연결 해제 → 이 탭이 들고 있는 키도 버림
     updateBanner();
     renderWhenIdle();
   });
@@ -284,14 +326,20 @@ function boot() {
     if (ev.type === 'status') {
       refreshSyncBadges(ctx);
       refreshSyncInfo(ctx);
+      refreshSettingsStatus(ctx);
       if (store.isReadOnly() !== bannerState.readOnly) updateBanner();
     } else if (ev.type === 'remote') {
       renderWhenIdle();
+    } else if (ev.type === 'vault') {
+      const locked = vaultNeedsUnlock(store);
+      if (locked && !wasLocked && state.tab === 'settings') openFold('vault'); // 보는 중에 잠김으로 바뀜
+      wasLocked = locked;
+      if (state.tab === 'dashboard' || state.tab === 'settings') renderWhenIdle();
     } else if (ev.type === 'notice') {
       toast(ev.message, { duration: 3500 });
     }
   });
-  setInterval(() => refreshSyncBadges(ctx), 30 * 1000); // '3분 전' 갱신
+  setInterval(() => { refreshSyncBadges(ctx); refreshSyncInfo(ctx); refreshSettingsStatus(ctx); }, 30 * 1000); // '3분 전' 갱신
 
   // 앱을 켜 둔 채 달이 바뀌면: 보던 달이 '이번 달'이었을 때만 새 이번 달로 갱신
   let lastCurrent = currentMonth();
@@ -312,7 +360,7 @@ function boot() {
     e.returnValue = '';
   });
   // 온라인/오프라인이 바뀌면 사진 올리기 버튼 상태 갱신
-  const onNet = () => { if (state.tab === 'import') renderWhenIdle(); };
+  const onNet = () => { refreshSettingsStatus(ctx); if (state.tab === 'import') renderWhenIdle(); };
   window.addEventListener('online', onNet);
   window.addEventListener('offline', onNet);
 
