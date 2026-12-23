@@ -16,7 +16,7 @@ export const MERCHANT_DICTIONARY = [
   ['쿠팡', 'food'], ['노브랜드', 'food'], ['트레이더스', 'food'], ['코스트코', 'food'], ['하나로마트', 'food'],
   ['마트', 'food'],
   // 생활용품(편의점 등)
-  ['gs25', 'living'], ['cu', 'living'], ['세븐일레븐', 'living'], ['이마트24', 'living'], ['다이소', 'living'],
+  ['gs25', 'living'], ['cu', 'living'], ['세븐일레븐', 'living'], ['이마트24', 'living'], ['다이소', 'living'], ['오늘의집', 'living'],
   // 교통
   ['카카오t', 'transport'], ['티머니', 'transport'], ['코레일', 'transport'], ['srt', 'transport'],
   ['택시', 'transport'], ['고속버스', 'transport'], ['지하철', 'transport'],

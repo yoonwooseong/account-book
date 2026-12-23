@@ -1,8 +1,8 @@
 // B-011 규칙 기반 붙여넣기 파서 (순수 함수).
 // parsePaste(text, { today, memberNames }) → { candidates, unparsed }
-//   후보 = { date|null, type, amount|null, merchant, kind: 'toss'|'receipt'|'card_sms'|'other', flags: [], raw }
+//   후보 = { date|null, type, amount|null, merchant, kind: 'toss'|'card_list'|'receipt'|'card_sms'|'other', flags: [], raw }
 //   unparsed = 어떤 프리셋에도 맞지 않은 원문 줄(버리지 않고 검토 화면 하단에 보여 줌)
-// 지원 프리셋(자동 판별, 섞여 있어도 됨): ① 카드 승인 문자 ② 토스 거래내역(라이브 텍스트) ③ 영수증(라이브 텍스트)
+// 지원 프리셋(자동 판별, 섞여 있어도 됨): ① 카드 승인 문자 ② 토스 거래내역(라이브 텍스트) ③ 영수증(라이브 텍스트) ④ 카드 앱 이용내역 목록
 import {
   cleanText, toAmount, hasForeign, resolveMonthDay, resolveFullDate, isFutureDate, addDays, normalizeMerchant,
 } from './normalize.js';
@@ -215,6 +215,65 @@ function parseToss(lines, today, memberNames, unparsed) {
   return out;
 }
 
+// ---------- ④ 카드 앱 이용내역 목록 (네이버페이 카드 상세 등) ----------
+// '12.05 행복마트 성수점 12,000원' + '10:20 일시불'. 같은 날 두 번째 거래부터는 날짜가 없고, 금액에 부호가 없다.
+
+const LIST_ROW_RE = /^(?:(?:(20\d{2}|\d{2})\.\s*)?(\d{1,2})\.\s*(\d{1,2})\.?\s+)?(.*[가-힣A-Za-z].*?)\s*(-\s*)?(?<![\d,])(\d{1,3}(?:,\d{3})+|\d+)\s*원\s*[>›〉]?$/;
+const LIST_META_RE = /^\d{1,2}:\d{2}(?:\s*[·|]?\s*(일시불|할부|\d{1,2}\s*개월|(?:승인|결제)?\s*취소))*\s*[>›〉]?$/;
+const PAY_KIND_RE = /일시불|할부|개월|취소/;
+
+const nextFilled = (lines, i) => {
+  let j = i + 1;
+  while (j < lines.length && !lines[j]) j += 1;
+  return j;
+};
+
+/** 목록의 한 행인가 → { date 조각, name, minus, amount } | null */
+function listRow(line) {
+  const m = LIST_ROW_RE.exec(line || '');
+  if (!m || BALANCE_LABEL_RE.test(line) || isBalanceTail(line) || RECEIPT_HINT_RE.test(m[4]) || RECEIPT_EXCLUDE_RE.test(m[4])) return null;
+  return { year: m[1], month: m[2], day: m[3], name: m[4], minus: !!m[5], amount: toAmount(m[6]) };
+}
+
+/** i 번째 줄에서 목록이 시작되는가. 다른 형식과 헷갈리지 않게 바로 뒤의 시각 줄까지 확인한다 */
+function startsCardList(lines, i) {
+  let at = i;
+  const header = isTossDateLine(lines[i]);
+  if (header) at = nextFilled(lines, i);
+  const row = listRow(lines[at]);
+  if (!row || row.minus) return false;
+  const meta = lines[nextFilled(lines, at)] || '';
+  if (!LIST_META_RE.test(meta)) return false;
+  // 날짜가 화면 위로 잘린 행으로 시작하면 결제 방식(일시불 등)까지 있어야 인정한다
+  return header || !!row.month || PAY_KIND_RE.test(meta);
+}
+
+function parseCardList(lines, today) {
+  const out = [];
+  let date = null;
+  for (const line of lines) {
+    if (isTossDateLine(line)) { date = tossDate(line, today); continue; }
+    if (LIST_META_RE.test(line)) {
+      const last = out[out.length - 1];
+      if (last) { last.raw += `\n${line}`; if (/취소/.test(line)) flagsFor(last, 'cancel'); }
+      continue;
+    }
+    const row = listRow(line);
+    if (row.month) {
+      date = row.year ? resolveFullDate(row.year, Number(row.month), Number(row.day))
+        : resolveMonthDay(Number(row.month), Number(row.day), today);
+    }
+    const c = candidate('card_list', line);
+    c.date = date;
+    c.merchant = cleanMerchant(row.name);
+    c.amount = row.amount;
+    if (row.minus) flagsFor(c, 'cancel');
+    if (!c.date || !c.merchant || c.amount == null) flagsFor(c, 'uncertain');
+    out.push(c);
+  }
+  return out;
+}
+
 // ---------- ③ 영수증 ----------
 
 const RECEIPT_HINT_RE = /합계|총액|결제\s*금액|받을\s*금액|공급\s*가액|부가세|부가가치세|사업자|영수증|매출전표|거스름|승인\s*금액/;
@@ -334,6 +393,20 @@ function segment(rawLines) {
       push();
       continue;
     }
+    if (!(cur && (cur.kind === 'toss' || cur.kind === 'sms')) && startsCardList(rawLines, i)) {
+      push();
+      const list = [];
+      let j = i;
+      for (; j < rawLines.length; j += 1) {
+        const l = rawLines[j];
+        if (!l) continue;
+        if (!isTossDateLine(l) && !LIST_META_RE.test(l) && !listRow(l)) break;
+        list.push(l);
+      }
+      chunks.push({ kind: 'card_list', lines: list });
+      i = j - 1;
+      continue;
+    }
     const webOnly = WEB_RE.test(line) && line.replace(WEB_RE, '').trim() === '';
     if (webOnly || SMS_START_RE.test(line)) {
       // '[Web발신]' 한 줄 뒤의 카드사 줄은 같은 문자
@@ -398,23 +471,28 @@ export function parsePaste(text, { today, memberNames = [] } = {}) {
   const candidates = [];
   const unparsed = [];
   const names = memberNames.map((n) => String(n || '').trim()).filter((n) => n.length >= 2);
-  for (const chunk of segment(lines)) {
+  const chunks = segment(lines);
+  chunks.forEach((chunk, ci) => {
     if (chunk.kind === 'sms') {
       // '[Web발신]' 뒤에 승인·취소 문자가 아닌 안내 문자가 온 경우 → 인식 못 한 줄
       if (!chunk.lines.some((l) => SMS_START_RE.test(l))) {
         unparsed.push(...chunk.lines.filter((l) => l.replace(WEB_RE, '').trim()));
-        continue;
+        return;
       }
       candidates.push(parseSms(chunk.lines, today));
     } else if (chunk.kind === 'toss') {
       candidates.push(...parseToss(chunk.lines, today, names, unparsed));
+    } else if (chunk.kind === 'card_list') {
+      candidates.push(...parseCardList(chunk.lines, today));
     } else {
+      // 카드 앱 목록 위·아래의 화면 글자(상태 표시줄·메뉴)는 금액이 있는 줄만 '인식 못 한 줄' 로 남긴다
+      const nearList = [chunks[ci - 1], chunks[ci + 1]].some((c) => c && c.kind === 'card_list');
       for (const group of splitReceipts(chunk.lines)) {
         if (looksLikeReceipt(group)) candidates.push(parseReceipt(group, today));
-        else unparsed.push(...group);
+        else unparsed.push(...(nearList ? group.filter((l) => /\d\s*원/.test(l)) : group));
       }
     }
-  }
+  });
   return { candidates, unparsed };
 }
 
