@@ -76,3 +76,36 @@ export async function prepareImage(file) {
   if (base64.length > MAX_BASE64) throw new ImageError('사진이 너무 커서 건너뛰었어요(10MB 초과)');
   return { base64, mediaType: 'image/jpeg', width: w, height: h };
 }
+
+export const OCR_MAX_SIDE = 2600; // 기기 안 OCR 은 작은 글씨를 위해 덜 줄인다(토스 캡쳐 1179×2556 은 그대로)
+
+/**
+ * B-035 기기 안 OCR 입력: File → ImageBitmap(EXIF 회전 반영, 긴 변 최대 OCR_MAX_SIDE, 흰 배경).
+ * 반환한 ImageBitmap 은 워커로 전송(소유권 이동)된다.
+ */
+export async function prepareBitmap(file) {
+  if (!file || (file.type && !file.type.startsWith('image/'))) throw new ImageError('사진 파일만 올릴 수 있어요');
+  const src = await decode(file);
+  const w0 = src.width || src.naturalWidth;
+  const h0 = src.height || src.naturalHeight;
+  if (!w0 || !h0) throw new ImageError(DECODE_FAIL);
+  const scale = Math.min(1, OCR_MAX_SIDE / Math.max(w0, h0));
+  const w = Math.max(1, Math.round(w0 * scale));
+  const h = Math.max(1, Math.round(h0 * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const g = canvas.getContext('2d');
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, w, h);
+  g.drawImage(src, 0, 0, w, h);
+  if (typeof src.close === 'function') src.close();
+  try {
+    return await createImageBitmap(canvas);
+  } catch (_) {
+    throw new ImageError(DECODE_FAIL);
+  } finally {
+    canvas.width = 0; // iOS 캔버스 메모리 즉시 해제
+    canvas.height = 0;
+  }
+}

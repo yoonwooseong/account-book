@@ -1,0 +1,115 @@
+{
+ "today": "2026-12-21",
+ "memberNames": [
+  "민준",
+  "서연"
+ ],
+ "note": "가상 데이터(실데이터·실명·실번호 아님). gen_samples.py 로 생성",
+ "images": {
+  "toss.png": [
+   {
+    "date": "2026-12-21",
+    "amount": 4500,
+    "merchant": "스타벅스 강남역점",
+    "type": "expense",
+    "flags": []
+   },
+   {
+    "date": "2026-12-21",
+    "amount": 300000,
+    "merchant": "이서연",
+    "type": "income",
+    "flags": [
+     "transfer"
+    ]
+   },
+   {
+    "date": "2026-12-20",
+    "amount": 3200,
+    "merchant": "GS25 역삼점",
+    "type": "expense",
+    "flags": []
+   },
+   {
+    "date": "2026-12-20",
+    "amount": 452300,
+    "merchant": "신한카드",
+    "type": "expense",
+    "flags": [
+     "card_bill"
+    ]
+   },
+   {
+    "date": "2026-12-20",
+    "amount": 27900,
+    "merchant": "쿠팡",
+    "type": "expense",
+    "flags": []
+   },
+   {
+    "date": "2026-12-20",
+    "amount": 3200000,
+    "merchant": "가나다상사 급여",
+    "type": "income",
+    "flags": []
+   },
+   {
+    "date": "2026-12-19",
+    "amount": 500000,
+    "merchant": "내 계좌로 이체",
+    "type": "expense",
+    "flags": [
+     "transfer"
+    ]
+   },
+   {
+    "date": "2026-12-19",
+    "amount": 8000,
+    "merchant": "김밥천국",
+    "type": "expense",
+    "flags": []
+   },
+   {
+    "date": "2026-12-19",
+    "amount": 13500,
+    "merchant": "넷플릭스",
+    "type": "expense",
+    "flags": []
+   }
+  ],
+  "receipt.jpg": [
+   {
+    "date": "2026-12-19",
+    "amount": 16300,
+    "merchant": "행복베이커리",
+    "type": "expense",
+    "flags": []
+   }
+  ],
+  "card_sms.png": [
+   {
+    "date": "2026-12-19",
+    "amount": 12000,
+    "merchant": "김밥천국",
+    "type": "expense",
+    "flags": []
+   },
+   {
+    "date": "2026-12-19",
+    "amount": 12000,
+    "merchant": "김밥천국",
+    "type": "expense",
+    "flags": [
+     "cancel"
+    ]
+   },
+   {
+    "date": "2026-12-20",
+    "amount": 38500,
+    "merchant": "배달의민족",
+    "type": "expense",
+    "flags": []
+   }
+  ]
+ }
+}

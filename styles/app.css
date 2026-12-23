@@ -455,3 +455,17 @@ button, input, select, textarea { font: inherit; color: inherit; }
 }
 .camera-steps { margin: 0; }
 .photo-ai-hint { margin: 12px 0 8px !important; }
+
+/* Sprint 3.5 사진 자동 입력 */
+.photo-progress { width: 100%; height: 8px; margin: 10px 0 0; accent-color: var(--brand); }
+.photo-progress[hidden] { display: none; }
+.photo-failed { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+.photo-failed .field-error { margin: 0; }
+.review-leftover { margin: 0 0 12px; }
+.review-leftover .muted { margin: 0; }
+.photo-method { margin: 10px 0 0 !important; }
+[data-photo-cancel] { margin-top: 4px; }
+.review-method { margin: 0 0 6px; font-size: 14px; font-weight: 600; color: var(--brand-dark); }
+.ai-mode { flex-wrap: wrap; }
+.ai-sub { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
+.ai-sub-title { font-size: 15px; font-weight: 700; margin: 0 0 6px; }

@@ -7,6 +7,7 @@ import {
   isValidMonth, monthOf, nowIso, validateTransaction, validateSettings, compareForStorage, mergeTransactions,
 } from './model.js';
 import { upsertRules, mergeRules } from './import/suggest.js';
+import { DEFAULT_GROQ_MODEL, isValidModelId } from './import/groq.js';
 
 const PREFIX = 'ab:v1:';
 export const KEY_SETTINGS = `${PREFIX}settings`;
@@ -545,8 +546,31 @@ export function learnRules(learn, { me } = {}) {
 // device 는 SECRET_KEYS 라 API 키도 백업·격리·로그·데이터 리포에 들어가지 않는다.
 
 export const AI_MODELS = ['claude-haiku-5-5', 'claude-sonnet-5-5'];
+export const AI_MODES = ['auto', 'groq', 'claude', 'local']; // Sprint 3.5 B-036
+const OCR_ENGINES = ['paddle', 'tesseract'];
 
-/** { enabled, apiKey, model, consentAt } — 없거나 이상한 값은 기본값으로 보정 */
+function normGroq(g) {
+  const o = isPlainObject(g) ? g : {};
+  return {
+    apiKey: typeof o.apiKey === 'string' ? o.apiKey : '',
+    model: isValidModelId(o.model) ? o.model : DEFAULT_GROQ_MODEL,
+    consentAt: typeof o.consentAt === 'string' ? o.consentAt : null,
+  };
+}
+
+function normLocal(l) {
+  const o = isPlainObject(l) ? l : {};
+  return {
+    engine: OCR_ENGINES.includes(o.engine) ? o.engine : null,
+    downloadedAt: typeof o.downloadedAt === 'string' ? o.downloadedAt : null,
+    bytes: Number.isInteger(o.bytes) && o.bytes >= 0 ? o.bytes : 0,
+  };
+}
+
+/**
+ * { enabled, apiKey, model, consentAt (= Claude, Sprint 3 그대로), mode, groq, local } — 이상한 값은 기본값으로 보정.
+ * 알 수 없는 mode 는 'auto'.
+ */
 export function getAi() {
   const a = getDevice().ai;
   const o = isPlainObject(a) ? a : {};
@@ -555,24 +579,39 @@ export function getAi() {
     apiKey: typeof o.apiKey === 'string' ? o.apiKey : '',
     model: AI_MODELS.includes(o.model) ? o.model : AI_MODELS[0],
     consentAt: typeof o.consentAt === 'string' ? o.consentAt : null,
+    mode: AI_MODES.includes(o.mode) ? o.mode : 'auto',
+    groq: normGroq(o.groq),
+    local: normLocal(o.local),
   };
 }
 
-/** patch: { enabled?, apiKey?, model?, consentAt? }. apiKey: '' 이면 삭제 */
+/**
+ * patch: { enabled?, apiKey?, model?, consentAt?, mode?, groq?: {…부분}, local?: {…부분} }.
+ * apiKey: '' 이면 삭제(Claude), groq.apiKey: '' 이면 Groq 키 삭제.
+ */
 export function setAi(patch) {
   const d = getDevice();
   const cur = getAi();
   const next = { ...cur, ...patch };
+  next.groq = normGroq({ ...cur.groq, ...(isPlainObject(patch.groq) ? patch.groq : {}) });
+  next.local = normLocal({ ...cur.local, ...(isPlainObject(patch.local) ? patch.local : {}) });
   if (!AI_MODELS.includes(next.model)) next.model = AI_MODELS[0];
+  if (!AI_MODES.includes(next.mode)) next.mode = 'auto';
   if (!next.apiKey) delete next.apiKey;
+  if (!next.groq.apiKey) delete next.groq.apiKey;
   d.ai = next;
   writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
   return getAi();
 }
 
-/** 키 삭제 + 끄기 (동의 기록은 남김) */
+/** Claude 키 삭제 + 끄기 (동의 기록은 남김) */
 export function clearAiKey() {
   return setAi({ apiKey: '', enabled: false });
+}
+
+/** Groq 키 삭제 (동의 기록은 남김) */
+export function clearGroqKey() {
+  return setAi({ groq: { apiKey: '' } });
 }
 
 // ---------- 백업 (data-schema §9) ----------

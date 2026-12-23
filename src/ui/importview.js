@@ -2,14 +2,20 @@
 // 검토 중인 상태는 모듈에 보관해서, 동기화 등으로 화면을 다시 그려도 사라지지 않는다.
 import { h, clear, categoryInfo } from './dom.js';
 import {
-  TYPES, TYPE_LABEL, MEMBERS, todayLocal, monthOf, formatNumber, formatDateHeader, parseAmountInput, groupDigits,
+  TYPES, TYPE_LABEL, MEMBERS, todayLocal, nowIso, monthOf, formatNumber, formatDateHeader, parseAmountInput, groupDigits,
 } from '../model.js';
 import { parsePaste, guessFromLine, tossLabel, MAX_PASTE } from '../import/parser.js';
 import {
   buildReviewRows, canCheck, retypeRow, setRowCategory, selectionSummary, rowsToSave, FLAG_LABEL,
 } from '../import/review.js';
 import { analyzeImage, estimateCost, formatCost, MODELS, MAX_IMAGES, ClaudeError } from '../import/claude.js';
-import { prepareImage } from '../import/image.js';
+import { analyzeImageGroq, formatGroqCost, GroqError } from '../import/groq.js';
+import { prepareImage, prepareBitmap } from '../import/image.js';
+import {
+  isSupported as isOcrSupported, isDownloaded as isOcrDownloaded, download as downloadOcr, recognize as ocrRecognize,
+  releaseEngine as releaseOcr, OcrError, OCR_ENGINE, OCR_TOTAL_BYTES, OCR_TOTAL_MB,
+} from '../import/ocr-local.js';
+import { boxesToText } from '../import/ocr-lines.js';
 
 /** 네이티브 append 는 null 을 "null" 글자로 넣으므로 걸러서 붙인다 */
 const add = (el, ...kids) => el.append(...kids.flat().filter((k) => k != null && k !== false));
@@ -21,9 +27,14 @@ const session = {
   unparsed: [],
   source: 'paste',
   costText: '',
+  methodText: '', // 결과 화면 상단 '어떤 방식으로 인식했는지'
   errors: [],
-  busy: null, // { done, total, ac }
-  previewUrl: null, // 카메라로 찍은 사진(AI 없음): objectURL — 메모리에서만 쓰고 저장·동기화하지 않음
+  busy: null, // { done, total, ac, text, percent }
+  failed: null, // { message, files, action: 'local'|'retry', settings } — 실패 시 [기기 안에서 인식]/[다시 시도] 버튼용(사진은 메모리에만)
+  leftover: null, // { files, numbers, label } — 검토 화면에서 못 읽은/남은 사진을 기기 안에서 이어 읽기(사진은 메모리에만)
+  appendSeq: 0, // 이어 읽은 행의 key 접두사(행 id 중복 방지)
+  previewUrl: null, // 자동 인식 불가 시 찍은 사진: objectURL — 메모리에서만 쓰고 저장·동기화하지 않음
+  previewReason: '',
 };
 
 /** 찍은 사진 미리보기 해제 (objectURL revoke) */
@@ -32,6 +43,7 @@ function clearPreview() {
     try { URL.revokeObjectURL(session.previewUrl); } catch (_) { /* 무시 */ }
   }
   session.previewUrl = null;
+  session.previewReason = '';
 }
 
 function resetSession() {
@@ -39,7 +51,10 @@ function resetSession() {
   session.rows = null;
   session.unparsed = [];
   session.costText = '';
+  session.methodText = '';
   session.errors = [];
+  session.failed = null;
+  session.leftover = null;
 }
 
 export function hasPendingReview() {
@@ -49,7 +64,7 @@ export function hasPendingReview() {
 /** 불러오기 화면을 떠나도 되는지 (검토 중이면 확인). true 면 떠남 */
 export function confirmLeaveImport() {
   if (session.busy) {
-    if (!window.confirm('사진 분석 중이에요. 취소하고 나갈까요?')) return false;
+    if (!window.confirm('사진을 읽는 중이에요. 취소하고 나갈까요?')) return false;
     session.busy.ac.abort();
     session.busy = null;
     return true;
@@ -75,6 +90,7 @@ function setReview(ctx, candidates, unparsed, extra = {}) {
   session.unparsed = unparsed;
   session.source = extra.source || 'paste';
   session.costText = extra.costText || '';
+  session.methodText = extra.methodText || '';
   session.errors = extra.errors || [];
 }
 
@@ -85,6 +101,39 @@ function startReview(ctx, candidates, unparsed, extra = {}) {
 }
 
 const isOnline = () => typeof navigator === 'undefined' || navigator.onLine !== false;
+
+/** 셀룰러 연결로 확인되면 true (navigator.connection 은 Safari 에 없음 → false) */
+function onCellular() {
+  const c = typeof navigator !== 'undefined' ? navigator.connection : null;
+  return !!(c && (c.type === 'cellular' || c.saveData === true));
+}
+
+// ---------- 인식 방식 결정 (B-036) ----------
+
+const METHOD_TEXT = {
+  groq: 'Groq 무료 AI로 인식',
+  claude: 'Claude AI로 인식',
+  local: '기기 안에서 인식(사진이 밖으로 나가지 않았어요)',
+};
+
+function groqReady(ai) { return !!(ai.groq.apiKey && ai.groq.consentAt); }
+function claudeReady(ai) { return !!(ai.enabled && ai.apiKey && ai.consentAt); }
+
+/**
+ * 이번 사진을 어떤 방식으로 읽을지. 반환: 'groq' | 'claude' | 'local' | 'livetext'
+ * 자동: Groq(키+동의+온라인) → Claude(키+동의+온라인) → 기기 안(지원 브라우저, 오프라인이면 받아 둔 경우만) → 라이브 텍스트
+ */
+function pickMethod(ai, { online, localSupported, localDownloaded }) {
+  const localOk = localSupported && (online || localDownloaded);
+  if (ai.mode === 'groq' && groqReady(ai) && online) return 'groq';
+  if (ai.mode === 'claude' && claudeReady(ai) && online) return 'claude';
+  if (ai.mode === 'local') return localOk ? 'local' : 'livetext';
+  if (ai.mode === 'auto') {
+    if (online && groqReady(ai)) return 'groq';
+    if (online && claudeReady(ai)) return 'claude';
+  }
+  return localOk ? 'local' : 'livetext';
+}
 
 // ---------- 입력 화면 ----------
 
@@ -102,7 +151,7 @@ function liveTextHelp() {
 
 function pastePanel(ctx) {
   const ta = h('textarea', {
-    id: 'paste-text', class: 'input paste-area', rows: '8', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
+    id: 'paste-text', class: 'input paste-area', rows: '6', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
     placeholder: '여기에 붙여넣기\n예) [Web발신] 신한카드(1234)승인 …', 'aria-describedby': 'paste-hint',
   });
   ta.value = session.draft;
@@ -144,7 +193,9 @@ function pastePanel(ctx) {
     startReview(ctx, res.candidates, res.unparsed, { source: 'paste' });
   };
 
+  // 최후 폴백: 이 브라우저에서 자동 인식을 못 할 때만 찍은 사진을 보여 주고 라이브 텍스트 복사를 안내
   const preview = session.previewUrl ? h('div', { class: 'camera-preview' },
+    h('p', { class: 'field-error' }, session.previewReason || '이 기기에서는 자동 인식을 할 수 없어요'),
     h('img', { src: session.previewUrl, alt: '찍은 사진', class: 'camera-img' }),
     h('ol', { class: 'help-list camera-steps' },
       h('li', null, '사진 속 글자를 ', h('strong', null, '길게 눌러'), ' 선택하고(라이브 텍스트) ', h('strong', null, '모두 선택 → 복사'), '하세요.'),
@@ -155,11 +206,9 @@ function pastePanel(ctx) {
   ) : null;
 
   return h('section', { class: 'panel', id: 'paste-panel' },
-    h('h2', { class: 'panel-title' }, '① 붙여넣기 (무료)'),
+    h('h2', { class: 'panel-title' }, '글자 붙여넣기'),
     preview,
-    h('p', { class: 'muted small' }, canRead
-      ? '토스 거래내역·영수증 캡쳐의 글자, 카드 승인 문자를 복사해 붙여 넣으세요. 여러 건이 섞여 있어도 돼요.'
-      : '입력칸을 길게 눌러 붙여 넣으세요. 토스 거래내역·영수증 캡쳐의 글자, 카드 승인 문자가 섞여 있어도 돼요.'),
+    h('p', { class: 'muted small' }, '카드 승인 문자처럼 이미 복사한 글자가 있으면 붙여 넣으세요. 여러 건이 섞여 있어도 돼요.'),
     h('label', { for: 'paste-text', class: 'visually-hidden' }, '붙여 넣을 텍스트'),
     ta,
     hint,
@@ -171,57 +220,108 @@ function pastePanel(ctx) {
   );
 }
 
-function photoPanel(ctx) {
+/** 지금 설정으로 사진을 올리면 어떻게 읽는지 한 줄 안내 */
+function methodHint(ctx) {
   const ai = ctx.store.getAi();
-  const panel = h('section', { class: 'panel', 'data-photo-panel': '' },
-    h('h2', { class: 'panel-title' }, '② 사진으로 올리기'));
-  if (!aiReady(ctx)) {
-    add(panel, 
-      h('p', { class: 'muted small' }, '영수증을 찍으면 사진이 위에 크게 보여요. 사진 속 글자를 복사해 붙여 넣으면 돼요(무료).'),
-      h('div', { class: 'btn-col' },
-        h('button', { type: 'button', class: 'btn btn-primary btn-block', onclick: () => openCamera(ctx, { capture: true }) }, '📷 카메라로 찍기'),
-        h('button', { type: 'button', class: 'btn btn-block', onclick: () => openCamera(ctx, { capture: false }) }, '사진 앨범에서 선택'),
-      ),
-      h('p', { class: 'muted small photo-ai-hint' }, '사진만 올려서 자동으로 읽게 하려면 AI 사진 인식을 켜세요(본인 Claude API 키, 캡쳐 1장 약 2원).'),
-      h('button', { type: 'button', class: 'btn btn-block', onclick: () => ctx.openAiSettings() }, 'AI 사진 인식 설정에서 켜기'),
-    );
-    return panel;
-  }
-  const status = h('p', { class: 'sync-result', 'aria-live': 'polite', 'data-photo-status': '' });
   const online = isOnline();
+  const m = pickMethod(ai, { online, localSupported: localSupported(), localDownloaded: !!ai.local.downloadedAt });
+  if (m === 'groq') return 'Groq 무료 AI 가 읽어요. 계좌·카드번호는 가린 뒤 올리세요.';
+  if (m === 'claude') return `Claude(${(MODELS[ai.model] || {}).label || ai.model})가 읽어요. 사진 1장 약 2원이 키 주인에게 청구돼요.`;
+  if (m === 'local') {
+    return ai.local.downloadedAt
+      ? '기기 안에서 읽어요. 사진이 밖으로 나가지 않아요.'
+      : `기기 안에서 읽어요(사진이 밖으로 나가지 않아요). 처음 한 번 인식 데이터 약 ${OCR_TOTAL_MB}MB 를 받아요.`;
+  }
+  return online ? '이 브라우저는 자동 인식을 지원하지 않아요. 찍은 사진의 글자를 복사해 붙여 넣으세요.' : '오프라인에서는 붙여넣기를 이용하세요';
+}
+
+function photoPanel(ctx) {
+  const status = h('p', { class: 'sync-result', 'aria-live': 'polite', 'data-photo-status': '' });
   const camera = h('button', {
-    type: 'button', class: 'btn btn-primary btn-block', disabled: !online || !!session.busy, 'data-photo-pick': '',
+    type: 'button', class: 'btn btn-primary btn-block btn-camera', disabled: !!session.busy, 'data-photo-pick': '',
     onclick: () => openCamera(ctx, { capture: true }),
   }, '📷 카메라로 찍기');
   const pick = h('button', {
-    type: 'button', class: 'btn btn-block', disabled: !online || !!session.busy, 'data-photo-pick': '',
+    type: 'button', class: 'btn btn-block', disabled: !!session.busy, 'data-photo-pick': '',
     onclick: () => openCamera(ctx, { capture: false }),
-  }, `사진 앨범에서 선택 (최대 ${MAX_IMAGES}장)`);
+  }, `사진·캡쳐 고르기 (최대 ${MAX_IMAGES}장)`);
   const cancel = h('button', {
     type: 'button', class: 'btn btn-block', hidden: !session.busy, 'data-photo-cancel': '',
     onclick: () => { if (session.busy) session.busy.ac.abort(); },
-  }, '분석 취소');
-  add(panel, 
-    h('p', { class: 'muted small' }, `모델: ${(MODELS[ai.model] || {}).label || ai.model}. 고른 사진이 Anthropic 으로 전송돼요. 계좌·카드번호는 가린 뒤 올리세요.`),
-    !online ? h('p', { class: 'field-error' }, '오프라인에서는 붙여넣기를 이용하세요') : null,
+  }, '취소');
+  const progress = h('progress', { class: 'photo-progress', max: '100', hidden: !session.busy, 'data-photo-progress': '' });
+  const failed = session.failed;
+  const methodEl = h('p', { class: 'muted small photo-method' }, methodHint(ctx));
+  const panel = h('section', { class: 'panel', id: 'photo-panel', 'data-photo-panel': '' },
+    h('h2', { class: 'panel-title' }, '사진으로 자동 입력'),
+    h('p', { class: 'muted small', 'data-photo-hint': '' }, '영수증·토스 거래내역·카드 문자 캡쳐를 찍거나 고르면 바로 읽어서 목록으로 보여 드려요.'),
+    h('div', { class: 'btn-col' }, camera, pick),
+    progress,
     status,
-    h('div', { class: 'btn-col' }, camera, pick, cancel),
+    cancel,
+    failed ? h('div', { class: 'photo-failed' },
+      h('p', { class: 'field-error' }, failed.message),
+      failed.files && failed.files.length > 0 && localSupported() ? h('button', {
+        type: 'button', class: 'btn btn-primary btn-block', 'data-photo-fallback': '',
+        onclick: () => { const files = failed.files; session.failed = null; runPhotos(ctx, files, 'local'); },
+      }, failed.action === 'retry' ? '다시 시도' : '기기 안에서 인식') : null,
+      failed.settings ? h('button', { type: 'button', class: 'btn btn-block', onclick: () => ctx.openAiSettings() }, '설정 열기') : null,
+    ) : null,
+    methodEl,
   );
-  if (session.busy) status.textContent = `${session.busy.done + 1}/${session.busy.total} 분석 중…`;
+  if (session.busy) renderBusy(status, progress, cancel);
+  checkLocalCache(ctx, methodEl);
   return panel;
 }
 
-function setPhotoStatus(text) {
-  const el = document.querySelector('[data-photo-status]');
-  if (el) { el.textContent = text; el.className = 'sync-result'; }
-  for (const pick of document.querySelectorAll('[data-photo-pick]')) pick.disabled = !!session.busy || !isOnline();
-  const cancel = document.querySelector('[data-photo-cancel]');
-  if (cancel) cancel.hidden = !session.busy;
+/**
+ * 캐시가 지워졌는데 downloadedAt 이 남아 있으면 기록을 지우고 안내를 고친다(Sprint 3.5 리뷰 🟢-2).
+ * 설정 화면을 열지 않아도 불러오기 화면에서 바로 맞춰진다.
+ */
+let cacheCheck = null;
+function checkLocalCache(ctx, methodEl) {
+  if (cacheCheck || session.busy || !ctx.store.getAi().local.downloadedAt) return;
+  cacheCheck = isOcrDownloaded().then((has) => {
+    if (!has && !session.busy && ctx.store.getAi().local.downloadedAt) {
+      ctx.safely(() => ctx.store.setAi({ local: { engine: null, downloadedAt: null, bytes: 0 } }));
+      if (methodEl.isConnected) methodEl.textContent = methodHint(ctx);
+    }
+  }).catch(() => {}).finally(() => { cacheCheck = null; });
 }
 
-function aiReady(ctx) {
-  const ai = ctx.store.getAi();
-  return ai.enabled && !!ai.apiKey;
+function renderBusy(status, progress, cancel) {
+  const b = session.busy;
+  if (!b) {
+    status.textContent = '';
+    progress.hidden = true;
+    cancel.hidden = true;
+    return;
+  }
+  status.textContent = b.text || '';
+  status.className = 'sync-result';
+  cancel.hidden = false;
+  if (b.percent != null) {
+    progress.hidden = false;
+    progress.value = b.percent;
+  } else {
+    progress.hidden = true;
+  }
+}
+
+/** 진행 상태 갱신(화면 전체를 다시 그리지 않음) */
+function setBusy(patch) {
+  if (session.busy) Object.assign(session.busy, patch);
+  const status = document.querySelector('[data-photo-status]');
+  const progress = document.querySelector('[data-photo-progress]');
+  const cancel = document.querySelector('[data-photo-cancel]');
+  if (status && progress && cancel) renderBusy(status, progress, cancel);
+  for (const b of document.querySelectorAll('[data-photo-pick]')) b.disabled = !!session.busy;
+}
+
+let localSupportCache = null;
+function localSupported() {
+  if (localSupportCache == null) localSupportCache = isOcrSupported();
+  return localSupportCache;
 }
 
 // 파일 입력은 body 에 하나씩 두고 재사용한다 → 입력 시트(＋)에서 눌러 시트가 닫혀도 결과를 받을 수 있다
@@ -251,7 +351,7 @@ function picker(capture) {
 
 /** 카메라(capture=true) 또는 앨범 열기. 반드시 탭 핸들러 안에서 동기 호출(iOS) */
 export function openCamera(ctx, { capture = true } = {}) {
-  if (session.busy) { ctx.toast('사진 분석 중이에요. 끝난 뒤 다시 시도하세요'); return; }
+  if (session.busy) { ctx.toast('사진을 읽는 중이에요. 끝난 뒤 다시 시도하세요'); return; }
   // 찍기 전에 확인(confirm 은 동기라 click 은 여전히 같은 탭 처리 안) — Sprint 3 리뷰 🟢-2
   if (session.rows && session.rows.length) {
     if (!window.confirm(`검토 중인 ${session.rows.length}건이 사라져요. 새 사진으로 시작할까요?`)) return;
@@ -262,9 +362,8 @@ export function openCamera(ctx, { capture = true } = {}) {
 }
 
 /**
- * 찍은/고른 사진 처리.
- * - AI 사진 인식이 켜져 있고 온라인: 축소 → Claude 인식 → 검토 화면
- * - 그 밖: 첫 사진을 붙여넣기 칸 위에 크게 보여 주고 라이브 텍스트 복사 안내(사진은 메모리에서만)
+ * 찍은/고른 사진 처리: 버튼 없이 바로 인식을 시작한다(진행 표시만) → 끝나면 검토 화면.
+ * 자동 인식을 쓸 수 없을 때(미지원 브라우저, 오프라인 + 기기 안 데이터 없음)만 라이브 텍스트 안내로 넘어간다.
  */
 function handlePhotos(ctx, files) {
   // 어느 탭에서 왔든 입력 시트는 닫는다(불러오기 탭에서 ＋ → 카메라, Sprint 3 리뷰 🟡-2)
@@ -275,93 +374,247 @@ function handlePhotos(ctx, files) {
     if (!window.confirm(`검토 중인 ${session.rows.length}건이 사라져요. 새 사진으로 시작할까요?`)) return;
   }
   if (session.rows) resetSession();
+  session.failed = null;
   if (ctx.state.tab !== 'import') ctx.goImport();
   if (ctx.state.tab !== 'import') return;
-  if (aiReady(ctx) && isOnline()) {
-    clearPreview();
-    ctx.render();
-    runImages(ctx, files);
+  const imgs = files.filter((f) => !f.type || f.type.startsWith('image/'));
+  if (!imgs.length) { ctx.toast('사진 파일만 올릴 수 있어요'); return; }
+  const ai = ctx.store.getAi();
+  const method = pickMethod(ai, { online: isOnline(), localSupported: localSupported(), localDownloaded: !!ai.local.downloadedAt });
+  if (method === 'livetext') {
+    showLiveTextFallback(ctx, imgs[0], isOnline() ? '이 브라우저는 자동 인식을 지원하지 않아요. 글자를 복사해 붙여 넣으세요' : '오프라인에서는 붙여넣기를 이용하세요');
     return;
   }
-  const img = files.find((f) => !f.type || f.type.startsWith('image/'));
-  if (!img) { ctx.toast('사진 파일만 올릴 수 있어요'); return; }
+  runPhotos(ctx, imgs, method);
+}
+
+function showLiveTextFallback(ctx, img, reason) {
   clearPreview();
   session.previewUrl = URL.createObjectURL(img);
-  if (aiReady(ctx)) ctx.toast('오프라인이라 AI 인식 대신 글자 복사로 진행해요', { duration: 3500 });
+  session.previewReason = reason;
   ctx.render();
   const el = document.getElementById('paste-panel');
   if (el) el.scrollIntoView({ block: 'start' });
 }
 
-async function runImages(ctx, files) {
-  if (session.busy) return;
-  let list = files.filter((f) => !f.type || f.type.startsWith('image/'));
-  if (!list.length) { ctx.toast('사진 파일만 올릴 수 있어요'); return; }
-  if (list.length > MAX_IMAGES) {
-    ctx.toast(`한 번에 ${MAX_IMAGES}장까지예요. 앞의 ${MAX_IMAGES}장만 분석해요`, { duration: 3500 });
-    list = list.slice(0, MAX_IMAGES);
+/** 기기 안 인식 데이터가 없으면 받는다(셀룰러면 1회 확인). true = 준비됨 */
+async function ensureLocalData(ctx, job) {
+  if (await isOcrDownloaded()) {
+    const ai = ctx.store.getAi();
+    if (!ai.local.downloadedAt) ctx.safely(() => ctx.store.setAi({ local: { engine: OCR_ENGINE, downloadedAt: nowIso(), bytes: OCR_TOTAL_BYTES } }));
+    return true;
   }
+  // 캐시가 비었는데 받은 기록이 남아 있으면 지운다(🟢-2)
+  if (ctx.store.getAi().local.downloadedAt) ctx.safely(() => ctx.store.setAi({ local: { engine: null, downloadedAt: null, bytes: 0 } }));
+  if (!isOnline()) throw new OcrError('offline', '오프라인에서는 붙여넣기를 이용하세요');
+  if (onCellular() && !window.confirm(`처음 한 번 기기 안 인식 데이터 약 ${OCR_TOTAL_MB}MB 를 받아요(이후엔 바로 돼요).\n지금 셀룰러 데이터로 연결돼 있어요. 받을까요?`)) {
+    throw new OcrError('declined', '받기를 취소했어요. Wi-Fi 에서 다시 시도하거나 붙여넣기를 이용하세요');
+  }
+  setBusy({ text: `처음 한 번 인식 데이터 받는 중… 0% (약 ${OCR_TOTAL_MB}MB)`, percent: 0 });
+  await downloadOcr({
+    signal: job.ac.signal,
+    onProgress: (got, total) => {
+      const p = Math.min(100, Math.floor((got / total) * 100));
+      if (p !== job.percent) setBusy({ text: `처음 한 번 인식 데이터 받는 중… ${p}% (약 ${OCR_TOTAL_MB}MB)`, percent: p });
+    },
+  });
+  ctx.safely(() => ctx.store.setAi({ local: { engine: OCR_ENGINE, downloadedAt: nowIso(), bytes: OCR_TOTAL_BYTES } }));
+  return true;
+}
+
+/** 사진 1장 → 후보 (방식별) */
+async function recognizeOne(ctx, file, method, env) {
+  const { ai, settings, names, today, signal } = env;
+  if (method === 'local') {
+    const bmp = await prepareBitmap(file);
+    const boxes = await ocrRecognize(bmp, { signal });
+    const text = boxesToText(boxes);
+    const res = parsePaste(text, { today, memberNames: names });
+    return { candidates: res.candidates, unparsed: res.unparsed, usage: null };
+  }
+  const img = await prepareImage(file);
+  if (signal.aborted) throw new OcrError('aborted', '');
+  const common = { imageBase64: img.base64, mediaType: img.mediaType, today, settings, memberNames: names, signal, isOnline };
+  const r = method === 'groq'
+    ? await analyzeImageGroq({ ...common, apiKey: ai.groq.apiKey, model: ai.groq.model })
+    : await analyzeImage({ ...common, apiKey: ai.apiKey, model: ai.model });
+  return { candidates: r.candidates, unparsed: [], usage: r.usage };
+}
+
+const STOP_CODES = ['key', 'forbidden', 'offline', 'no_key', 'network', 'rate', 'model_gone', 'unsupported', 'download', 'storage', 'declined'];
+
+/**
+ * 사진들을 차례로 읽는다.
+ * opts.append: 검토 화면의 지금 행 뒤에 이어 붙인다(🟡-2 남은 사진 기기 안 인식). opts.numbers: 원래 사진 번호(오류 문구용)
+ */
+async function runPhotos(ctx, files, method, opts = {}) {
+  if (session.busy) return;
+  const append = !!(opts.append && session.rows);
+  let list = files;
+  let numbers = Array.isArray(opts.numbers) && opts.numbers.length === files.length ? opts.numbers : null;
+  if (list.length > MAX_IMAGES) {
+    ctx.toast(`한 번에 ${MAX_IMAGES}장까지예요. 앞의 ${MAX_IMAGES}장만 읽어요`, { duration: 3500 });
+    list = list.slice(0, MAX_IMAGES);
+    if (numbers) numbers = numbers.slice(0, MAX_IMAGES);
+  }
+  const numOf = (i) => (numbers ? numbers[i] : i + 1);
+  clearPreview();
+  session.failed = null;
+  if (append) session.leftover = null;
   const ai = ctx.store.getAi();
   const settings = ctx.store.getSettings();
-  const names = memberNames(settings);
-  const today = todayLocal();
+  const env = { ai, settings, names: memberNames(settings), today: todayLocal(), signal: null };
   const ac = new AbortController();
-  const job = { done: 0, total: list.length, ac };
+  env.signal = ac.signal;
+  const job = { done: 0, total: list.length, ac, text: '', percent: null };
   session.busy = job;
+  if (ctx.state.tab === 'import') ctx.render();
+  const label = method === 'local' ? '기기 안에서 읽는 중' : 'AI 가 읽는 중';
   const all = [];
+  const unparsed = [];
   const errors = [];
+  const leftover = []; // AI 로 못 읽은 사진(오류·0건) + 멈춘 뒤 남은 사진 → 기기 안에서 이어 읽기 후보
+  const leftNums = [];
   const usage = { input: 0, output: 0 };
   let analyzed = 0;
-  for (let i = 0; i < list.length; i += 1) {
-    if (ac.signal.aborted) break;
-    job.done = i;
-    setPhotoStatus(`${i + 1}/${list.length} 분석 중…`);
-    try {
-      const img = await prepareImage(list[i]);
+  let stopErr = null;
+  let prepFailed = false; // 기기 안 인식 데이터 받기(준비) 단계 실패
+  try {
+    if (method === 'local') await ensureLocalData(ctx, job);
+    for (let i = 0; i < list.length; i += 1) {
       if (ac.signal.aborted) break;
-      const r = await analyzeImage({
-        apiKey: ai.apiKey, model: ai.model, imageBase64: img.base64, mediaType: img.mediaType,
-        today, settings, memberNames: names, signal: ac.signal, isOnline,
-      });
-      usage.input += r.usage.input;
-      usage.output += r.usage.output;
-      analyzed += 1;
-      for (const c of r.candidates) {
-        if (c.kind === 'toss') tossLabel(c, names);
-        all.push(c);
+      job.done = i;
+      setBusy({ text: list.length > 1 ? `${label}… ${i + 1}/${list.length}` : `${label}…`, percent: null });
+      try {
+        const r = await recognizeOne(ctx, list[i], method, env);
+        analyzed += 1;
+        if (r.usage) { usage.input += r.usage.input; usage.output += r.usage.output; }
+        for (const c of r.candidates) {
+          if (method !== 'local' && c.kind === 'toss') tossLabel(c, env.names);
+          all.push(c);
+        }
+        unparsed.push(...r.unparsed);
+        if (!r.candidates.length) {
+          errors.push(`${numOf(i)}번째 사진: 거래를 찾지 못했어요`);
+          leftover.push(list[i]);
+          leftNums.push(numOf(i));
+        }
+      } catch (e) {
+        if (ac.signal.aborted || (e && e.code === 'aborted')) break;
+        const known = e && (e instanceof ClaudeError || e instanceof GroqError || e instanceof OcrError || e.name === 'ImageError');
+        errors.push(`${numOf(i)}번째 사진: ${known ? e.message : '알 수 없는 오류가 났어요'}`);
+        leftover.push(list[i]);
+        leftNums.push(numOf(i));
+        // 키·권한·한도·연결 오류는 다음 사진도 같은 결과라 멈춘다 → 남은 사진도 이어 읽기 후보
+        if (e && STOP_CODES.includes(e.code)) {
+          stopErr = e;
+          for (let j = i + 1; j < list.length; j += 1) { leftover.push(list[j]); leftNums.push(numOf(j)); }
+          break;
+        }
       }
-      if (!r.candidates.length) errors.push(`${i + 1}번째 사진: 거래를 찾지 못했어요`);
-    } catch (e) {
-      if (ac.signal.aborted || (e && e.code === 'aborted')) break;
-      const msg = e && (e instanceof ClaudeError || e.name === 'ImageError') ? e.message : '알 수 없는 오류가 났어요';
-      errors.push(`${i + 1}번째 사진: ${msg}`);
-      // 키·권한·오프라인 오류는 다음 사진도 같은 결과라 멈춘다
-      if (e && ['key', 'forbidden', 'offline', 'no_key', 'network'].includes(e.code)) break;
     }
+  } catch (e) {
+    // 기기 안 인식 데이터 받기 실패·취소
+    if (!(ac.signal.aborted || (e && e.code === 'aborted'))) {
+      stopErr = e instanceof OcrError ? e : new OcrError('failed', '기기 안 인식을 준비하지 못했어요');
+      prepFailed = true;
+    }
+  } finally {
+    if (method === 'local') releaseOcr(); // 아이폰 메모리 반환(다음 사진 때 다시 시작)
   }
   const aborted = ac.signal.aborted;
   if (session.busy !== job) return; // 화면을 떠나며 취소함 → 결과 버림
   session.busy = null;
-  const costText = analyzed ? `이번 분석 비용: ${formatCost(estimateCost(usage, ai.model))}` : '';
+  const backToInput = () => { setBusy({}); if (ctx.state.tab === 'import') ctx.render(); };
+
+  if (append) { finishAppend(ctx, { all, unparsed, errors, aborted, stopErr, prepFailed, list, numbers, method }); return; }
+
+  let costText = '';
+  if (analyzed && method === 'groq') costText = formatGroqCost(usage);
+  else if (analyzed && method === 'claude') costText = `이번 분석 비용: ${formatCost(estimateCost(usage, ai.model))}`;
   if (aborted && !all.length) {
-    setPhotoStatus('');
-    ctx.toast('분석을 취소했어요');
-    if (ctx.state.tab === 'import') ctx.render();
+    ctx.toast('취소했어요');
+    backToInput();
     return;
   }
-  if (!all.length) {
-    setPhotoStatus('');
-    ctx.toast(errors[0] || '거래를 찾지 못했어요', { type: 'error', duration: 5000 });
-    if (ctx.state.tab === 'import') ctx.render();
+  if (!all.length && !unparsed.length) {
+    const msg = stopErr ? stopErr.message : (errors[0] || '거래를 찾지 못했어요');
+    // AI 경로는 오류 종류·0건과 상관없이 [기기 안에서 인식] 1탭(🟡-1). 자동으로 넘어가지는 않는다(사진이 어디로 갈지 사용자가 고름)
+    // 기기 안 데이터 받기 실패는 [다시 시도] 1탭(🟡-3) — 같은 사진으로 이어 받고 바로 인식
+    const aiFail = method !== 'local';
+    const retry = method === 'local' && prepFailed && !(stopErr && stopErr.code === 'unsupported');
+    session.failed = {
+      message: msg,
+      files: aiFail || retry ? list : null,
+      action: retry ? 'retry' : 'local',
+      settings: !!(stopErr && ['key', 'forbidden', 'model_gone', 'no_key'].includes(stopErr.code)),
+    };
+    const hasButton = (aiFail || retry) && localSupported();
+    if (!hasButton) ctx.toast(msg, { type: 'error', duration: 5000 });
+    backToInput();
     return;
   }
-  if (aborted) errors.push('남은 사진은 분석을 취소했어요');
+  if (aborted) errors.push('남은 사진은 취소했어요');
+  else if (stopErr && list.length > analyzed + 1) errors.push('남은 사진은 읽지 않았어요');
+  const extra = { source: method === 'local' ? 'ocr' : 'ai', costText, errors, methodText: METHOD_TEXT[method] };
+  setReview(ctx, all, unparsed, extra);
+  // 🟡-2: AI 로 못 읽은/남은 사진은 검토 화면에서 1탭으로 기기 안에서 이어 읽는다
+  if (method !== 'local' && !aborted && leftover.length && localSupported()) {
+    session.leftover = {
+      files: leftover,
+      numbers: leftNums,
+      label: stopErr ? `남은 ${leftover.length}장 기기 안에서 인식` : `못 읽은 ${leftover.length}장 기기 안에서 인식`,
+    };
+  }
   if (ctx.state.tab !== 'import') {
-    setReview(ctx, all, [], { source: 'ai', costText, errors });
-    ctx.toast('사진 분석이 끝났어요. 불러오기에서 확인하세요', { duration: 3500 });
+    ctx.toast('사진을 다 읽었어요. 불러오기에서 확인하세요', { duration: 3500 });
     return;
   }
-  startReview(ctx, all, [], { source: 'ai', costText, errors });
+  window.scrollTo(0, 0);
+  ctx.render();
+}
+
+/** 이어 읽은 결과를 지금 검토 행 뒤에 붙인다(사용자가 고친 기존 행은 그대로) */
+function finishAppend(ctx, { all, unparsed, errors, aborted, stopErr, prepFailed, list, numbers, method }) {
+  const rerender = () => { if (ctx.state.tab === 'import') ctx.render(); };
+  if (!session.rows) return; // 그사이 저장·처음으로
+  if (aborted && !all.length && !unparsed.length) {
+    // 취소: 다시 누를 수 있게 버튼을 되살린다
+    session.leftover = { files: list, numbers: numbers || list.map((_, i) => i + 1), label: `남은 ${list.length}장 기기 안에서 인식` };
+    ctx.toast('취소했어요');
+    rerender();
+    return;
+  }
+  const { store } = ctx;
+  const settings = store.getSettings();
+  const me = store.getDevice().me || 'joint';
+  session.appendSeq += 1;
+  const added = buildReviewRows(all, { settings, existing: store.getAllTransactions(), me });
+  for (const r of added) r.key = `a${session.appendSeq}${r.key}`;
+  session.rows = session.rows.concat(added);
+  session.unparsed = session.unparsed.concat(unparsed);
+  // 앞서 AI 가 못 읽은 사진에 대한 오류 문구는 이번 결과로 바꾼다
+  const n = all.length;
+  const notes = [];
+  if (prepFailed && stopErr) {
+    notes.push(stopErr.message);
+    if (localSupported() && stopErr.code !== 'unsupported') {
+      session.leftover = { files: list, numbers: numbers || list.map((_, i) => i + 1), label: `남은 ${list.length}장 다시 시도` };
+    }
+  } else {
+    if (!n && !errors.length) notes.push('기기 안에서도 거래를 찾지 못했어요'); // 찾았으면 상단 '어떤 방식으로 인식' 줄로 충분(빨간 오류로 보이지 않게)
+  }
+  if (aborted) notes.push('남은 사진은 취소했어요');
+  session.errors = [...notes, ...errors];
+  const LOCAL_NOTE = '남은 사진은 기기 안에서 인식';
+  if (!prepFailed && !session.methodText.includes(LOCAL_NOTE)) {
+    session.methodText = session.methodText ? `${session.methodText} · ${LOCAL_NOTE}` : METHOD_TEXT[method];
+  }
+  if (ctx.state.tab !== 'import') {
+    ctx.toast('사진을 다 읽었어요. 불러오기에서 확인하세요', { duration: 3500 });
+    return;
+  }
+  rerender();
 }
 
 // ---------- 검토 화면 ----------
@@ -519,6 +772,7 @@ function renderReview(ctx, root) {
   };
 
   const onSave = () => {
+    if (session.busy) { ctx.toast('남은 사진을 읽는 중이에요. 끝난 뒤 저장하세요'); return; }
     const { items, learn } = rowsToSave(rows);
     if (!items.length) { ctx.toast('저장할 거래를 선택해 주세요'); return; }
     let res = null;
@@ -531,8 +785,11 @@ function renderReview(ctx, root) {
     ctx.setTab('list');
   };
 
+  saveBtn.addEventListener('click', onSave); // Sprint 3 에서 연결이 빠져 있던 버그 수정(Sprint 3.5)
+
   const onCancel = () => {
     if (rows.length && !window.confirm(`검토 중인 ${rows.length}건이 사라져요. 처음으로 돌아갈까요?`)) return;
+    if (session.busy) { session.busy.ac.abort(); session.busy = null; }
     resetSession();
     ctx.render();
   };
@@ -557,10 +814,14 @@ function renderReview(ctx, root) {
         me ? h('button', { type: 'button', class: 'chip-btn', onclick: () => setAllMember(me) }, `모두 나(${settings.members[me].name})로`) : null,
       ),
     ),
+    session.methodText ? h('p', { class: 'review-method' }, session.methodText) : null,
     session.costText ? h('p', { class: 'muted small review-cost' }, session.costText) : null,
     session.errors.length ? h('ul', { class: 'review-errors' }, session.errors.map((e) => h('li', { class: 'field-error' }, e))) : null,
+    leftoverBox(ctx),
     rows.length
-      ? h('p', { class: 'muted small review-tip' }, '라벨이 붙은 행은 기본으로 빠져 있어요. 확인 후 체크하면 함께 저장돼요.')
+      ? h('p', { class: 'muted small review-tip' }, rows.some((r) => r.flags.length || !canCheck(r))
+        ? `확인이 필요한 ${rows.filter((r) => r.flags.length || !canCheck(r)).length}건(표시가 붙은 행)은 빠져 있어요. 나머지는 바로 저장하면 돼요.`
+        : '추천 카테고리로 채웠어요. 맞으면 바로 저장하세요.')
       : h('div', { class: 'empty' }, h('p', { class: 'empty-title' }, '인식한 거래가 없어요'),
         h('p', { class: 'empty-desc' }, '아래 인식 못 한 줄을 눌러 직접 입력하거나, 처음으로 돌아가 다시 붙여 넣으세요.')),
     list,
@@ -577,11 +838,40 @@ function renderReview(ctx, root) {
   refresh();
 }
 
+/** 검토 화면: 못 읽은/남은 사진을 기기 안에서 이어 읽는 버튼 + 진행 표시(🟡-2) */
+function leftoverBox(ctx) {
+  const left = session.leftover;
+  if (!left && !session.busy) return null;
+  const status = h('p', { class: 'sync-result', 'aria-live': 'polite', 'data-photo-status': '' });
+  const progress = h('progress', { class: 'photo-progress', max: '100', hidden: true, 'data-photo-progress': '' });
+  const cancel = h('button', {
+    type: 'button', class: 'btn btn-block', hidden: true, 'data-photo-cancel': '',
+    onclick: () => { if (session.busy) session.busy.ac.abort(); },
+  }, '취소');
+  const btn = left && !session.busy ? h('button', {
+    type: 'button', class: 'btn btn-primary btn-block', 'data-photo-pick': '', 'data-photo-leftover': '',
+    onclick: () => {
+      const cur = session.leftover;
+      if (!cur || session.busy) return;
+      runPhotos(ctx, cur.files, 'local', { append: true, numbers: cur.numbers });
+    },
+  }, left.label) : null;
+  const box = h('div', { class: 'photo-failed review-leftover' },
+    btn,
+    btn ? h('p', { class: 'muted small' }, '사진이 밖으로 나가지 않아요. 찾은 거래는 아래 목록에 이어 붙여요.') : null,
+    progress,
+    status,
+    cancel,
+  );
+  if (session.busy) renderBusy(status, progress, cancel);
+  return box;
+}
+
 export function renderImport(ctx, root) {
   if (session.rows) { renderReview(ctx, root); return; }
   add(root, 
     h('header', { class: 'topbar' }, h('h1', { class: 'page-title' }, '불러오기')),
-    pastePanel(ctx),
     photoPanel(ctx),
+    pastePanel(ctx),
   );
 }

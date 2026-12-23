@@ -253,7 +253,18 @@ merge(local, remote):
     "enabled": true,
     "apiKey": "<기기에만 저장 — Claude API 키>",
     "model": "claude-haiku-5-5",
-    "consentAt": "2026-12-20T03:00:00.000Z"
+    "consentAt": "2026-12-20T03:00:00.000Z",
+    "mode": "auto",
+    "groq": {
+      "apiKey": "<기기에만 저장 — Groq API 키>",
+      "model": "qwen/qwen3.8-27b",
+      "consentAt": "2026-12-21T03:00:00.000Z"
+    },
+    "local": {
+      "engine": "paddle",
+      "downloadedAt": "2026-12-21T03:05:00.000Z",
+      "bytes": 42108305
+    }
   },
   "sync": {
     "lastSyncAt": "2026-12-20T03:41:00.000Z",
@@ -274,6 +285,11 @@ merge(local, remote):
 - `ai` (Sprint 3, B-030 · 선택 기능): `enabled`(boolean, 기본 false), `apiKey`(사용자 본인 Claude API 키, 없으면 필드 없음), `model`(`claude-haiku-5-5` 기본 \| `claude-sonnet-5-5`, 그 밖의 값은 기본값으로 보정), `consentAt`(처음 켤 때 전송 동의 시각 ISO, 없으면 null).
   - `apiKey` 는 GitHub 토큰과 같은 규칙: device(`SECRET_KEYS`) 에만 있으므로 백업·데이터 리포·격리본·로그·URL·오류 메시지에 들어가지 않는다. `x-api-key` 헤더로 `https://api.anthropic.com` 요청에만 붙는다. 연결 해제(GitHub)와 무관하게 유지되고, "키 삭제" 시 `apiKey` 제거 + `enabled:false`.
   - device 가 손상되면 §10 규칙대로 키도 버려진다(다시 입력). 기기 전용이라 **schemaVersion 1 유지**.
+- `ai` 확장 (Sprint 3.5, B-034~036 · v0.4.0): 기존 `enabled`/`apiKey`/`model`/`consentAt` 은 **Claude 설정으로 그대로** 둔다(구버전 호환, 마이그레이션 없음). 추가 필드:
+  - `mode`: `"auto"`(기본) \| `"groq"` \| `"claude"` \| `"local"`. 알 수 없는 값은 `auto` 로 보정. 자동 순서 = Groq(키+동의+온라인) → Claude(키+동의+온라인) → 기기 안 인식 → 라이브 텍스트 안내.
+  - `groq`: `{ apiKey, model, consentAt }`. `apiKey` 는 사용자 본인 Groq 무료 키(없으면 필드 없음), `Authorization: Bearer` 헤더로 `https://api.groq.com` 요청에만 붙는다. `model` 기본 `qwen/qwen3.8-27b`(형식이 이상하면 기본값), `consentAt` 은 처음 키를 저장할 때 받은 전송 동의 시각(없으면 null). "Groq 키 삭제" 시 `apiKey` 만 제거(동의 기록 유지).
+  - `local`: `{ engine: "paddle"|"tesseract"|null, downloadedAt, bytes }` — 기기 안 OCR 자원(Cache API `ab-ocr-v1`)을 받은 상태 표시용. 실제 판정은 캐시 존재 여부로 다시 확인하며, 캐시가 지워졌으면 `null`/0 으로 되돌린다.
+  - Groq 키도 GitHub 토큰·Claude 키와 같은 규칙(device = `SECRET_KEYS`): 백업·데이터 리포·격리본·로그·URL·오류 메시지에 없음. 기기 전용이라 **schemaVersion 1 유지**.
 - **첫 연결**(또는 다른 리포·브랜치로 변경) 시 `sync` 를 새로 만들고, 이 기기의 모든 월 파일을 dirty 로, 그 달의 모든 거래 id 를 pending 으로 둔다 → 원격과 merge 후 push(덮어쓰기 아님). `sha["settings.json"]` 이 없으면 원격 settings 를 `updatedAt` 과 상관없이 채택한다(원격이 없으면 로컬 settings 를 올림).
 
 ## 8. inbox 항목 (Sprint 4~, 참고)

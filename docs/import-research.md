@@ -13,6 +13,7 @@
 4. **월말 일괄 정리는 "파일 업로드(b)"** — 특히 **뱅크샐러드 '데이터 내보내기'(최근 1년, 엑셀)** 가 모든 카드·계좌를 한 파일로 모아줘서 카드사별 양식 대응보다 효율적. 카드사 파일은 프리셋 매핑으로 보조.
 5. **오픈뱅킹/마이데이터 API(e)는 불가** — 허가받은 사업자·이용기관 전용. 제외.
 6. **캡쳐 이미지 자동 등록(2026-12-20 추가)** — 기본은 iOS 라이브 텍스트 복사 → 붙여넣기 파서(d와 같은 부품). 선택 기능으로 Claude API 비전(사용자 본인 키). 상세는 아래 [이미지 자동 등록](#이미지-자동-등록-2026-12-20-추가).
+7. **무료 자동 인식(2026-12-21 추가, Sprint 3.5 제안)** — "직접 복사 없이" 자동 인식하라는 사용자 요청. **1순위 = Groq 무료 플랜 비전(사용자 본인 무료 키)**, **폴백 = 기기 안 PaddleOCR(한국어 PP-OCRv5) → 기존 파서**. Gemini 무료 티어는 약관이 개인정보 제출을 금지하고 사람이 검토할 수 있어 제외를 제안한다. 상세는 아래 [무료 자동 인식 (Sprint 3.5)](#무료-자동-인식-sprint-35).
 
 ---
 
@@ -247,9 +248,134 @@
 
 ---
 
+## 무료 자동 인식 (Sprint 3.5)
+
+- 작성: 기획(planner) · 2026-12-21 · 긴급 리서치 스파이크
+- 배경: 사용자 요청 — "이미지에서 내가 복사하는 것 말고, **자동으로 인식**하는 기능으로 바꿔 줘." 방식 우선순위(사용자 지시): **① 무료 AI → ② 오픈소스(브라우저 안에서 실행) → ③ 무료 OCR.**
+- 제약: 서버 없음(GitHub Pages), 빌드·npm 없음, 아이폰 Safari PWA 가 주 환경, 한국어 필수, 금융 캡쳐라 개인정보가 중요하다.
+- 조사 기준일: 2026-12-21. 무료 한도는 자주 바뀌고, 공식 표에 없는 값이 많다. **공식 문서로 확인한 값과 제3자 관측값을 구분**해서 적었다. 실제 호출로 확인해야 하는 것은 ⚠️ 로 표시했다(사용자 전역 규칙: 새 API 는 먼저 실제로 호출해 확인).
+
+### 결론 먼저
+1. **1순위 = Groq 무료 플랜 + `qwen/qwen3.8-27b`(비전) — 사용자 본인 무료 키(BYOK).** 이미지를 넣을 수 있고, 엄격한 JSON 스키마 출력(`strict: true`)을 지원한다. 기본 설정에서 입력을 저장하지 않는다. 무료 플랜은 카드 등록이 없어서 **키가 새어도 요금이 나가지 않는다**. 지금 있는 Claude 흐름(구조화 출력 → 앱 재검증 → 후보 검토)을 그대로 쓴다. **단, 브라우저 직접 호출(CORS)이 되는지 아직 확인하지 못했다 ⚠️ → 메인 세션이 먼저 검증한다.**
+2. **폴백 = 기기 안 OCR: PaddleOCR PP-OCRv5 한국어 모델(onnxruntime-web, WASM).** 사진이 기기 밖으로 나가지 않고, 키·네트워크(첫 다운로드 뒤)가 필요 없다. 결과 텍스트는 기존 `src/import/parser.js`(`parsePaste`)로 넘긴다. 빌드 없이 붙이기가 까다롭고 아이폰 WASM 메모리 버그 위험이 있어서 **스프린트 첫 단계에 통과 기준이 있는 스파이크(반나절)** 를 두고, 실패하면 **Tesseract.js 7.0.0(kor)** 으로 바꾼다.
+3. **Gemini 무료 티어는 제외를 제안한다.** 기술 조건(비전, JSON 스키마, 한국 사용 가능, 무료 한도)은 가장 좋다. 하지만 약관이 "무료 서비스에 **민감·기밀·개인 정보를 제출하지 마라**"고 하고, 무료 입력은 **제품 개선(학습)에 쓰이며 사람이 읽을 수 있다**. 금융 캡쳐는 이 조건과 정면으로 충돌한다.
+4. **브라우저 내장 기능은 쓸 수 없다.** Chrome Prompt API 는 데스크톱 Chrome 전용이고 한국어를 지원하지 않는다. TextDetector 는 Safari 에서 기능 플래그 뒤에 있다. iOS 라이브 텍스트는 웹 API 가 없다.
+5. **Transformers.js 소형 VLM(GLM-OCR 등)은 아이폰에서 불가.** 650MB 수준 모델에 GPU 메모리 약 2GB 가 필요해서 Safari 가 탭을 종료한다.
+
+### ① 무료 AI API (브라우저에서 사용자 키로 직접 호출)
+
+| 후보 | 무료 한도 | 비전 | 구조화 출력 | 브라우저 CORS | 학습 · 사람 검토 | 한국 | 키 발급 | 판단 |
+|---|---|---|---|---|---|---|---|---|
+| **Groq 무료 플랜** `qwen/qwen3.8-27b`(Preview) | 제3자 관측 **30 RPM · 1,000 RPD · 8K TPM · 200K TPD**. 공식 표(Developer 기본값)는 10 RPM · 100 RPD · 8K TPM · 200K TPD 로 나와 서로 다름 ⚠️ | O. 요청당 최대 3장, 장당 **2,048 토큰 고정**, 요청 최대 20MB | **JSON Schema `strict: true` 지원**(공식 목록) | ⚠️ 미확인. SDK 는 `dangerouslyAllowBrowser` 옵션이 있으나, 제3자 글은 브라우저 출처 허용 안 한다고 주장 | **기본 보존 안 함.** 장애·남용 조사 때만 최대 30일 로그(옵트아웃 가능), 누구나 ZDR 켤 수 있음. 학습 금지는 DPA 의 제3자 요약만 확인 ⚠️ | ⚠️ 가입으로 확인 | console.groq.com, 카드 불필요(무료 플랜) | **1순위** |
+| **Gemini 무료 티어** `gemini-3.5-flash-lite` / `3.1-flash-lite` | 공식 표에 없음. 제3자 관측(2026-10-21) **Flash-Lite 15 RPM · 500 RPD**, Flash 5 RPM · 20 RPD | O. 384px 이하는 258 토큰, 크면 768px 타일당 258 토큰. 요청 최대 20MB. HEIC 도 받음 | O(JSON 스키마, `enum`·`required`·`additionalProperties`) | ⚠️ 미확인(Google 은 "운영 환경에서 키를 클라이언트에 두지 말라"고 함) | **무료 = 제품 개선에 사용 + 사람 검토 가능.** 약관: "Do not submit sensitive, confidential, or personal information to the Unpaid Services." | O(지원 지역 목록에 South Korea) | AI Studio. 2026-05-28 부터 새 키는 auth key, 제한 없는 standard key 는 거절됨. 만 18세 이상 | **제외 제안**(약관 충돌) |
+| Mistral 무료(Free/Experiment) | 공식 수치 확인 못 함 ⚠️ | 비전 모델 있음 | JSON 모드 | ⚠️ 미확인 | **무료 모드는 입력·출력을 학습에 쓸 수 있음**(옵트아웃 가능). 제3자 글은 전화번호 인증·학습 동의가 가입 조건이라고 함 | — | 전화번호 인증 | 보류 |
+| OpenRouter `:free` 모델 | 20 RPM · **50 RPD**(크레딧 $10 이상 구매 이력 시 1,000) | 무료 비전 모델이 수시로 바뀜 | 모델마다 다름 | ⚠️ | **제공자마다 다름.** 무료 모델용 학습 허용 설정이 따로 있음 | — | 이메일 | 제외(모델·정책 변동, 한도 적음) |
+| GitHub Models | — | — | — | — | — | — | — | **불가: 2026-07-30 은퇴** |
+| Cloudflare Workers AI | 일 무료 할당 있음 | O | O | 계정 API 는 Worker(서버 코드)를 거쳐야 함 | — | — | 계정 토큰 | 제외("서버 없음" 위반) |
+| (참고) Claude BYOK — Sprint 3 구현 | 유료(Haiku 5.5 캡쳐 1장 약 2원) | O | O | O(헤더 필요) | API 입력은 기본적으로 학습 안 함(Sprint 3 조사) | O | Console | 유료 선택지로 유지 |
+
+**Groq 상세(공식 문서)**
+- 엔드포인트: `POST https://api.groq.com/openai/v1/chat/completions`(OpenAI 호환). 헤더 `Authorization: Bearer <키>`, `content-type: application/json`.
+- 이미지: user 메시지 content 에 `{ "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,..." } }`. 장당 2,048 입력 토큰으로 계산된다. 이미지 URL 요청은 최대 20MB(초과 시 400). base64 별도 한도는 문서에 없다 ⚠️. ([Groq Vision](https://console.groq.com/docs/vision))
+- 모델 `qwen/qwen3.8-27b`: 텍스트+이미지 입력, 컨텍스트 131,072, 최대 출력 16,384, **Preview**. `reasoning_effort`(`none` = 생각 없이 답, `low`/`medium`/`high`), `reasoning_format`(`hidden` 이면 최종 답만). 유료 단가 입력 $0.80 / 출력 $4.00(100만 토큰당 추정, 단위 표기 불명확 ⚠️). ([Qwen3.8 27B 모델 페이지](https://console.groq.com/docs/model/qwen/qwen3.8-27b))
+- 구조화 출력: `response_format: { type: "json_schema", json_schema: { name, strict: true, schema } }`. strict 지원 모델 목록에 `qwen/qwen3.8-27b` 가 있다. ([Structured Outputs](https://console.groq.com/docs/structured-outputs))
+- 데이터: "By default, Groq does not retain customer data for inference requests." 장애·남용 조사 때 최대 30일 로그, Data Controls 에서 옵트아웃·ZDR. ([Your Data](https://console.groq.com/docs/your-data)) 학습 금지 조항은 Services Agreement/DPA 를 직접 읽어 확인해야 한다 ⚠️([Services Agreement](https://console.groq.com/docs/legal/services-agreement), [DPA](https://console.groq.com/docs/legal/customer-data-processing-addendum)).
+- 한도: 조직(계정) 단위로 걸린다(키 단위 아님). 정확한 값은 콘솔 Limits 화면이 기준. ([Rate Limits](https://console.groq.com/docs/rate-limits), 제3자 관측: [benchlm — Groq free tier](https://benchlm.ai/free-tier/groq), [activepieces — Groq free tier](https://www.activepieces.com/blog/groq-free-tier-daily-request-limits-2026-guide))
+- 실사용 계산: 캡쳐 1장 ≈ 이미지 2,048 + 지시문·카테고리 약 1,000 + 출력 약 1,500 = **약 4,500 토큰**. 8K TPM 이면 **분당 1~2장**, 200K TPD 면 **하루 약 40장**이다. 부부가 하루 몇 장 쓰는 데에는 충분하지만 **여러 장을 연달아 올리면 429 가 날 수 있다** → 순차 처리 + 429 때 `retry-after` 만큼 기다렸다 재시도(최대 1회) + 그래도 안 되면 기기 안 OCR 로 넘기기.
+- 한국어 정확도: Qwen3-VL 계열은 OCR 을 32개 언어로 넓혔다고 발표했으나, 한국어를 콕 집은 공식 수치는 못 찾았다 ⚠️ ([Qwen3-VL GitHub](https://github.com/qwenlm/qwen3-vl)). → 스프린트에서 가상 샘플 3장으로 잰다.
+- 이미지 해상도: 장당 토큰이 2,048 로 고정이라 **서버에서 줄여서 볼 가능성**이 있다. 세로로 긴 토스 캡쳐(1179×2556)의 작은 글씨가 뭉개지는지 ⚠️ 확인하고, 뭉개지면 **세로로 2조각으로 잘라 보내기**(같은 요청 2장, 최대 3장 제한 안)를 쓴다.
+- 위험: Preview 모델이라 예고 후 내려갈 수 있다(같은 회사가 `llama-4-scout` 를 2026-07-17 에 내렸다 — [Groq changelog](https://console.groq.com/docs/changelog)). → 모델 ID 를 코드 상수 1곳에 두고, 설정에서 바꿀 수 있게 하고, `GET /openai/v1/models` 로 비전 모델이 있는지 연결 테스트에서 확인한다.
+
+**Gemini 상세(공식 문서)**
+- 무료 모델 목록(가격 페이지): `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-2.5-flash-lite`, `gemini-3-flash-preview`, `gemini-3.8-flash`, `gemini-3.6-flash` 등. **무료 티어는 모든 모델이 "Used to improve our products: Yes".** ([Gemini pricing](https://aistudio.google.com/docs/pricing))
+- 무료 한도: 공식 표는 일부 특수 모델만 숫자를 싣고 나머지는 AI Studio 화면에서 보라고 한다. Flash-Lite 15 RPM · 500 RPD 는 제3자 관측값이다. ([Rate limits](https://aistudio.google.com/docs/rate-limits), [imisofts — 2026-10-21 관측](https://imisofts.com/blog/gemini-api-free-tier-limits/), [aifreeapi — per tier](https://www.aifreeapi.com/en/posts/gemini-api-rate-limits-per-tier), [limitdex — 2026-12-07](https://limitdex.com/gemini-api-usage-limits))
+- 약관(Unpaid Services, 2026-03-23 시행): 입력과 응답을 서비스 제공·개선에 사용, "human reviewers may read, annotate, and process your API input and output", **"Do not submit sensitive, confidential, or personal information to the Unpaid Services."**, 만 18세 이상. ([Gemini API Additional Terms](https://aistudio.google.com/docs/terms))
+- 한국: 지원 지역 목록에 포함. ([Available regions](https://aistudio.google.com/docs/available-regions))
+- 엔드포인트: 새 기본은 `POST https://generativelanguage.googleapis.com/v1beta/interactions`(헤더 `x-goog-api-key`, `Api-Revision: 2026-05-20`, 이미지 `{type:"image", data, mime_type}`, 구조화 `response_format.schema`). 기존 `.../v1beta/models/{model}:generateContent` 도 "legacy 지만 완전 지원". ([Image understanding](https://aistudio.google.com/docs/image-understanding), [Structured output](https://aistudio.google.com/docs/structured-output), [Interactions API](https://ai.google.dev/gemini-api/docs/interactions))
+- 키: 2026-05-28 이후 새 키는 서비스 계정에 묶인 auth key, 제한 없는 standard key 는 거절된다. 공식 권고는 "Never expose keys client-side in production". ([Using Gemini API keys](https://aistudio.google.com/docs/api-key?generate-content=true))
+- 판단: **기술적으로는 최상이지만 약관상 금융 캡쳐를 보내면 안 된다.** 마스킹해도 이름·가맹점·금액·시각이 남아 개인정보다. 결제 계정을 연결한 유료 티어는 학습에 쓰지 않지만 "무료"가 아니다. → 제외 제안, 사용자가 위험을 알고도 원하면 Could(B-037)로만 둔다.
+
+**기타**
+- Mistral: 무료 모드 학습 기본 사용·옵트아웃 가능([Mistral 도움말 — 학습 사용](https://help.mistral.ai/en/articles/323757-do-you-use-my-user-data-to-train-your-artificial-intelligence-models), [옵트아웃 방법](https://help.mistral.ai/en/articles/455207-can-i-opt-out-of-my-input-or-output-data-being-used-for-training)). 무료 한도·CORS 를 공식으로 확인하지 못해 보류.
+- OpenRouter: [Limits](https://openrouter.ai/docs/limits), [Provider logging — 무료/유료 학습 설정 분리](https://openrouter.ai/docs/guides/privacy/provider-logging).
+- GitHub Models: "fully retired on July 30, 2026". ([GitHub Docs](https://docs.github.com/en/github-models/use-github-models/prototyping-with-ai-models))
+
+### ② 브라우저 안 오픈소스
+
+| 후보 | 라이선스 | 한국어 근거 | 첫 로딩 | 아이폰 1장(추정) | 자체 호스팅 | 빌드 없이 | 판단 |
+|---|---|---|---|---|---|---|---|
+| **PaddleOCR PP-OCRv5** (`PP-OCRv5_mobile_det` + `korean_PP-OCRv5_mobile_rec`) + `@paddleocr/paddleocr-js` 0.4.2 + onnxruntime-web | Apache-2.0(모델·SDK), ORT MIT | **공식 88.0%**(한국어 5,007장 데이터셋, 이전 세대 대비 +65.0%p). 사용기: 음절은 모두 맞고 띄어쓰기가 일부 빠짐 | 전송 기준 **약 19MB** 보고(한국어). 파일 합계는 워커 번들 11.3MB + ORT wasm + det + kor rec 7.9MB(tar) 등 **약 30~45MB 추정** | **5~15초 추정**(근거: M1 Pro 멀티스레드 3.7초/쪽, 데스크톱 단일 스레드 한국어 9초(다운로드 포함). 아이폰은 COOP/COEP 를 못 켜서 단일 스레드) ⚠️ | O. 모든 파일 100MB 미만. 저장소 +수십 MB(1GB 권장 한도 안) | **까다로움**: SDK 가 `js-yaml`·`clipper-lib`·`@techstark/opencv-js`·`onnxruntime-web` 를 bare import → **import map** 필요(Safari 16.4+ 지원). 한국어는 내장 `lang` 이 아니라 **모델 이름·URL 직접 지정** | **폴백 1순위(스파이크 게이트)** |
+| Tesseract.js 7.0.0 + `kor` | Apache-2.0 | 공개 벤치마크 없음 ⚠️. 디지털 캡쳐(깨끗한 글자)는 나은 편, 사진 영수증은 약할 것으로 예상 | `kor` best_int 1.57MB(일반 6.95MB) + WASM 코어 수 MB → **약 5~8MB** | 5~20초 추정 ⚠️. iOS 17 에서 멈춤 이력(2023, 이후 버전에서 우회) | O | **쉬움**(UMD 스크립트 + 워커, 경로 3개 지정) | 폴백의 폴백 |
+| Transformers.js + GLM-OCR(0.9B) 등 VLM | MIT 등 | — | 약 650MB | **불가**: GPU 메모리 약 2GB 필요, 아이폰 Safari 가 탭 종료. SafeOCR 도 아이폰에선 PP-OCRv5 WASM 으로 대체 | 파일 크기상 사실상 불가 | 어려움 | 제외 |
+| Transformers.js + Florence-2 | MIT | OCR 이 영어 중심, 한국어 근거 없음 ⚠️ | 수백 MB | 무거움 | — | — | 제외 |
+
+**PaddleOCR 상세와 위험**
+- 공식 브라우저 SDK: `@paddleocr/paddleocr-js` 최신 0.4.2, Apache-2.0, `exports` 는 ESM(`dist/index.mjs` 81KB) + 워커 번들(`dist/assets/worker-entry-*.js` 11.3MB, `new URL(..., import.meta.url)` 로 생성). 기본 모델은 Baidu BOS(`https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/<모델>_onnx_infer.tar`) 에서 받고, ORT wasm 은 jsDelivr 에서 받는다 → **둘 다 자체 호스팅으로 바꿔야 한다**(CSP·개인정보·가용성). 내장 언어는 `ch`/`chinese_cht`/`en`/`japan` 뿐이고 `korean` 을 `lang` 으로 주면 오류다 → `textRecognitionModelName: "korean_PP-OCRv5_mobile_rec"` + 모델 URL 직접 지정(사용기에서 동작 확인). ([npm 파일 목록](https://data.jsdelivr.com/v1/packages/npm/@paddleocr/paddleocr-js@0.4.2?structure=flat), [package.json](https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/package.json), [PaddleOCR 브라우저 배포 문서](https://www.paddleocr.ai/main/en/version3.x/inference_deployment/cross_platform/browser.html), [dev.to — Web Worker 에서 PaddleOCR 한국어 실행기](https://dev.to/tofutoon/running-paddleocr-in-a-web-worker-four-tests-and-a-reading-order-bug-1h0c))
+- 한국어 정확도: [PP-OCRv5 다국어 모델 표](https://www.paddleocr.ai/main/en/version3.x/algorithm/PP-OCRv5/PP-OCRv5_multi_languages.html) — `korean_PP-OCRv5_mobile_rec` 88.0. ONNX 변환본(Apache-2.0, kor rec 13MB onnx): [monkt/paddleocr-onnx](https://huggingface.co/monkt/paddleocr-onnx). v5 det 는 v5 rec 와만 짝을 맞춘다.
+- 아이폰 동작 근거: [SafeOCR](https://github.com/ysjprojects/safeocr) 가 아이폰·아이패드에서 PP-OCRv5 WASM(약 21MB 번들)을 기본 엔진으로 쓴다. 스레드 헤더(COOP/COEP)가 없어도 단일 스레드로 동작한다고 적었다.
+- **위험 1 — iOS 26 WASM 메모리 버그**: [WebKit 304810](https://bugs.webkit.org/show_bug.cgi?id=304810) — Safari 26.x 에서 WASM 컴파일 스레드 메모리가 계속 늘어 탭이 강제 종료된다. 주로 Emscripten ASYNCIFY 빌드에서 재현되고, onnxruntime 이슈와 연관이 거론됐다(2026-09 에도 재현). ORT 의 WebGPU(JSEP) 빌드가 ASYNCIFY 를 쓰므로 **WASM 전용(비 JSEP) 빌드 + `numThreads: 1`** 을 쓰고, 3장 연속 처리로 종료되지 않는지 실기기에서 본다 ⚠️. 아이폰 WebContent 프로세스 한도는 약 2GB 로 관측됐다([Apple 포럼](https://developer.apple.com/forums/thread/823061)).
+- **위험 2 — CSP**: WASM 컴파일에는 `script-src 'wasm-unsafe-eval'` 이 필요하다(Sprint 2 CSP 확장). 모듈 워커는 `worker-src 'self'`.
+- **위험 3 — 빌드 없음**: import map 으로 bare import 를 `vendor/ocr/` 파일에 연결해야 한다. opencv-js 가 메인 스레드에도 static import 되면 10MB 가량이 두 번 받아질 수 있다 → 스파이크에서 확인.
+- **위험 4 — 줄 순서**: OCR 은 글자 상자(좌표)를 돌려준다. 토스 목록은 "가맹점(왼쪽) · 금액(오른쪽)"이 같은 높이에 있으므로 **세로로 겹치는 상자를 한 줄로 묶어 왼쪽→오른쪽으로 이어 붙인 뒤** `parsePaste` 로 넘긴다. 사용기에서 숫자 앞 띄어쓰기가 빠지는 현상(`표는12,000원`)이 있었으므로 파서가 이 형태도 받아야 한다.
+
+### ③ 브라우저 내장
+| 기능 | 상태 | 판단 |
+|---|---|---|
+| Chrome 내장 AI(Prompt API, Gemini Nano, 이미지 입력·`responseConstraint` 스키마) | Chrome 148 웹 출시. **Windows/macOS/Linux/Chromebook Plus 만**, Android·iOS 미지원. 입력 언어 en/ja/es/de/fr — **한국어 없음**. 저장공간 22GB·GPU 4GB 이상 요구 ([Prompt API](https://developer.chrome.com/docs/ai/prompt-api), [Chrome at I/O 2026](https://developer.chrome.com/blog/chrome-at-io26)) | 제외(아이폰 불가, 한국어 불가) |
+| Shape Detection `TextDetector` | Chrome 은 플래그 뒤([Shape Detection](https://developer.chrome.com/docs/capabilities/shape-detection)). Safari 는 설정 > Safari > 고급 > 기능 플래그 "Shape Detection API" 로만 켜지고 iOS 18 이후 동작이 끊겼다는 보고([WebKit 281848](https://bugs.webkit.org/show_bug.cgi?id=281848), [WebKit 198174](https://bugs.webkit.org/show_bug.cgi?id=198174)) | 제외 |
+| iOS 라이브 텍스트 | 기기 기능, 웹에서 호출할 API 없음 | 지금의 수동 경로로만 유지 |
+
+### 추천 설계 (기존 코드 재사용)
+```
+사진(카메라/앨범) → image.js prepareImage (긴 변 1568px, JPEG 0.85, EXIF 제거)
+  ├─ [1순위] Groq 키 있음 + 온라인 + 동의됨
+  │     → groq.js: OpenAI 호환 요청(image_url data URL + 지시문)
+  │       response_format = json_schema(strict) ← claude.js buildSchema/buildPrompt 그대로
+  │     → finish_reason === "stop" 일 때만 파싱 → claude.js toCandidates 로 재검증
+  │     → (429/네트워크/CORS/5xx) → "기기 안에서 인식할까요?" 1탭 → 폴백
+  ├─ [유료 선택] Claude 키 → 기존 claude.js (변경 없음)
+  └─ [폴백] 기기 안 OCR (ocr-local.js, 워커)
+        → 글자 상자 → 줄 재구성(순수 함수) → 텍스트
+        → parser.js parsePaste(text, { today, memberNames }) → 후보[]
+  ↓ 공통
+review.js buildReviewRows (중복·라벨·카테고리 추천) → 검토 화면 → 일괄 저장 (source:"paste")
+```
+- `buildSchema`·`buildPrompt`·`toCandidates`·`LABELS`·`KINDS` 는 claude.js 에서 공용 모듈로 옮기거나 그대로 import 한다(동작 변경 없이). 제공자별 차이는 **요청 본문, 헤더, 응답 꺼내기, 오류 코드 매핑** 4개뿐이다.
+- 자동 인식 결과는 지금처럼 **바로 저장하지 않고** 검토 화면을 거친다.
+
+### 개인정보 위험 정리 (사용자에게 그대로 보여 줄 내용)
+| 방식 | 사진이 어디로 가나 | 저장·학습 | 키 유출 시 |
+|---|---|---|---|
+| Groq 무료(1순위) | Groq(미국) 서버로 전송 | 기본 저장 안 함. 장애·남용 조사 때 최대 30일 로그 가능 → **Data Controls 에서 ZDR 켜기 권장**. 학습 금지는 약관 원문 확인 필요 ⚠️ | 카드 없는 무료 플랜이라 **요금 0**, 다른 사람이 무료 한도를 써 버릴 수는 있음 → 콘솔에서 키 삭제 |
+| Gemini 무료(제외 제안) | Google 서버로 전송 | **학습에 사용 + 사람이 읽을 수 있음. 약관이 개인정보 제출 금지** | 무료라 요금 0 |
+| Claude(유료 선택) | Anthropic 서버로 전송 | API 입력은 기본 학습 안 함 | **요금 청구** 가능 → 월 한도 설정 |
+| 기기 안 OCR(폴백) | **기기 밖으로 안 나감** | 없음 | 키 없음 |
+- 공통 완화: 처음 켤 때 동의 화면, 계좌·카드번호가 보이면 가리고 올리라는 안내, 키는 기기 localStorage 에만(백업·동기화·로그·URL 에 없음), CSP `connect-src` 에 실제 쓰는 도메인 1개씩만 추가.
+
+### 메인 세션 실측 결과 (2026-12-21, 기록란)
+- (메인 세션이 아래 sprint-3_5 "0. 사전 검증" 목록을 실제로 호출한 뒤 여기에 결과를 적는다. 키 값은 적지 않는다.)
+
+---
+
 ## 사용자 확인 필요
 0. **이미지 자동 등록 방식** — 기본은 "라이브 텍스트 복사 → 붙여넣기"(무료, 키 없음)이고, 원하면 Claude API 키(본인 결제, 캡쳐 1장 약 2원)를 넣어 "사진 바로 올리기"를 켜는 구성입니다. 괜찮을까요? *기본값: 둘 다 만들고, AI 는 키를 넣은 기기에서만 켜짐*
 1. **주로 쓰는 카드/은행**은 어디인가요? (예: 공동생활비 = ○○카드, 남편 = ○○, 아내 = ○○) — 파서·프리셋 우선순위를 정합니다. *기본값: 신한·삼성·KB국민·현대 + 카카오뱅크·토스뱅크 순으로 지원*
 2. **뱅크샐러드(또는 토스) 가계부를 이미 쓰고 계신가요?** 쓰신다면 엑셀 업로드를 Sprint 3으로 앞당깁니다. *기본값: 안 씀 → Sprint 5*
 3. **카드 승인 SMS를 유료(카드당 월 200~300원)로 받을 의향**이 있나요? 단축어 완전 자동화는 SMS로 오는 카드에만 됩니다. *기본값: 주로 쓰는 공동카드 1장만 SMS 신청*
 4. **단축어에 GitHub 토큰을 넣는 것**(폰 안에만 저장, 단축어 공유 금지)에 동의하시나요? *기본값: 동의 → c1 inbox 방식*
+5. **(Sprint 3.5) Groq 무료 키 발급과 전송 동의** — console.groq.com 에서 무료 키(카드 불필요)를 만들어 주실 수 있나요? 캡쳐가 Groq(미국) 서버로 가고, 기본 설정에서는 저장되지 않습니다(Data Controls 에서 ZDR 켜기 권장). *기본값: 발급 + ZDR 켜기. 키가 없으면 기기 안 인식만 켜짐*
+6. **(Sprint 3.5) Gemini 무료 티어 제외** — 한도와 기능은 가장 좋지만, 약관이 무료 서비스에 개인정보를 보내지 말라고 하고 사람이 입력을 읽을 수 있습니다. 제외해도 될까요? *기본값: 제외*
+7. **(Sprint 3.5) 기기 안 인식 첫 다운로드** — 처음 한 번 약 20~45MB 를 받습니다(이후 캐시). 괜찮을까요? *기본값: 괜찮음, Wi-Fi 가 아니면 한 번 더 확인*
+
+### 메인 세션 실측 결과 (2026-12-21, curl, 키 없이)
+| 항목 | 결과 |
+|---|---|
+| Groq `OPTIONS /openai/v1/chat/completions` (Origin github.io) | **204**, `access-control-allow-origin: *`, `allow-headers: authorization,content-type`, POST 허용 → 브라우저 직접 호출 가능 |
+| Groq 키 없이 POST | 401 `invalid_api_key`, 401에도 ACAO `*` 붙음 → 오류 메시지 읽기 가능 |
+| Groq expose-headers | 응답에 `access-control-expose-headers` 없음 → **브라우저에서 `x-ratelimit-*`, `retry-after` 헤더 못 읽음**. 429는 상태코드만으로 처리할 것 |
+| Groq 모델 목록·실제 비전 호출 | 키 없어서 미확인 (키 수령 후) |
+| Gemini preflight | 200, ACAO=origin (가능하지만 약관상 제외) |
+| Mistral preflight | 200, ACAO `*` (학습 기본 사용으로 제외) |
+| PaddleOCR det tar | 200, 4.84MB |
+| PaddleOCR korean rec tar | 200, 13.5MB |
+| paddleocr-js 0.4.2 / tesseract.js 7.0.0 (jsDelivr) | 200 |

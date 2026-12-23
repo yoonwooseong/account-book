@@ -4,6 +4,9 @@
 // 여기서는 등록 URL 의 v 값으로 캐시 이름을 만든다(이 파일은 배포 때 고칠 필요 없음).
 const CACHE_VERSION = new URL(self.location.href).searchParams.get('v') || 'dev';
 const CACHE_NAME = `ab-shell-${CACHE_VERSION}`;
+// 기기 안 OCR 자원(vendor/ocr/, 약 42MB): 앱 셸과 분리된 캐시. 첫 사용 때 앱(ocr-local.js)이 채운다.
+// precache 하지 않고, APP_VERSION 이 올라가도 지우지 않는다. OCR 자원 버전이 바뀔 때만 이름을 바꾼다(ocr-local.js OCR_CACHE 와 같은 값).
+const OCR_CACHE = 'ab-ocr-v1';
 
 const SHELL = [
   './',
@@ -34,6 +37,11 @@ const SHELL = [
   './src/import/review.js',
   './src/import/claude.js',
   './src/import/image.js',
+  './src/import/groq.js',
+  './src/import/ocr-lines.js',
+  './src/import/ocr-local.js',
+  './src/import/ocr-worker.js',
+  './src/import/ocr-quiet.js',
   './icons/icon.svg',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -62,7 +70,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(keys
-        .filter((k) => k.startsWith('ab-shell-') && k !== CACHE_NAME)
+        .filter((k) => (k.startsWith('ab-shell-') && k !== CACHE_NAME) || (k.startsWith('ab-ocr-') && k !== OCR_CACHE))
         .map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
@@ -76,6 +84,17 @@ self.addEventListener('fetch', (event) => {
 
   // 버전 확인용 요청(?fresh=…)은 캐시를 거치지 않고 네트워크로
   if (url.searchParams.has('fresh')) return;
+
+  // 기기 안 OCR 자원: 별도 캐시 우선 → 없으면 네트워크(캐시에 넣는 일은 앱이 진행률과 함께 한다)
+  const scope = new URL('./', self.location.href).pathname;
+  if (url.pathname.startsWith(`${scope}vendor/ocr/`)) {
+    event.respondWith(
+      caches.open(OCR_CACHE)
+        .then((c) => c.match(req, { ignoreSearch: true }))
+        .then((hit) => hit || fetch(req)),
+    );
+    return;
+  }
 
   // 앱 페이지 이동: 캐시된 셸(index.html) 우선 → HTML·JS·CSS 가 항상 같은 버전.
   // 새 버전은 SW 업데이트(새 캐시) + 사용자의 새로고침으로만 반영된다.

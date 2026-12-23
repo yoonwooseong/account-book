@@ -97,6 +97,28 @@ const BALANCE_LABEL_RE = /^(잔액|남은\s*금액)\s*[:：]?\s*(\d{1,3}(?:,\d{3
 const FOREIGN_AMT_RE = /^[+-]?\s*(?:\$|USD|US\$)\s*[\d.,]+$|^[+-]?\s*[\d.,]+\s*(?:USD|달러)$/i;
 const TIME_RE = /^\d{1,2}:\d{2}(?:\s|$|·|\|)/;
 const TOSS_NOISE_RE = /^(체크카드|신용카드|자동이체|입금|출금|이체|결제|전체|입출금|거래내역|필터|검색|더보기|이번\s*달|지난\s*달|\d{1,2}월|[▾▼∨⌄>›]+)$/;
+// 기기 안 OCR(B-035)은 같은 높이의 글자를 한 줄로 잇는다: '스타벅스 -4,500원'(이름+금액), '체크카드 1,234,560원'(보조 정보+잔액)
+const SIGNED_INLINE_RE = /^(.*[가-힣A-Za-z].*?)\s*([+-])\s*(\d{1,3}(?:,\d{3})+|\d+)\s*원$/;
+const TRAILING_BALANCE_RE = /^(.*?)\s*(\d{1,3}(?:,\d{3})+|\d+)\s*원$/;
+
+/** OCR 한 줄 '이름 -4,500원' → ['이름', '-4,500원'] (이미 따로 된 줄이면 그대로) */
+function splitInlineAmount(line) {
+  if (SIGNED_RE.test(line) || FOREIGN_AMT_RE.test(line)) return [line];
+  const m = SIGNED_INLINE_RE.exec(line);
+  if (!m) return [line];
+  const name = m[1].replace(/[\s·|]+$/, '').trim();
+  return name ? [name, `${m[2]}${m[3]}원`] : [line];
+}
+
+/** '체크카드 1,234,560원'·'· 입금 1,234,560원' 처럼 보조 정보 + 부호 없는 금액 = 잔액 줄 */
+function isBalanceTail(line) {
+  const m = TRAILING_BALANCE_RE.exec(line);
+  if (!m || !m[1]) return false;
+  const head = m[1].replace(/^[\s·|]+|[\s·|]+$/g, '');
+  return head === '' || TOSS_NOISE_RE.test(head);
+}
+
+const isSignedLine = (line) => SIGNED_RE.test(line) || FOREIGN_AMT_RE.test(line) || SIGNED_INLINE_RE.test(line);
 
 function tossDate(line, today) {
   if (line === '오늘') return today;
@@ -135,8 +157,8 @@ function parseTossBlock(date, lines, memberNames, unparsed) {
   const names = [];
   const amounts = [];
   let trailing = 0; // 마지막 금액 줄 뒤에 남은 이름 줄 수 (화면 아래에서 잘린 행)
-  for (const line of lines) {
-    if (TIME_RE.test(line) || TOSS_NOISE_RE.test(line) || BALANCE_LABEL_RE.test(line)) continue;
+  for (const line of lines.flatMap(splitInlineAmount)) {
+    if (TIME_RE.test(line) || TOSS_NOISE_RE.test(line) || BALANCE_LABEL_RE.test(line) || isBalanceTail(line)) continue;
     const s = SIGNED_RE.exec(line);
     if (s) { amounts.push({ sign: s[1], value: toAmount(s[2]), line }); trailing = 0; continue; }
     if (FOREIGN_AMT_RE.test(line)) { amounts.push({ sign: line.trim()[0] === '+' ? '+' : '-', value: null, foreign: true, line }); trailing = 0; continue; }
@@ -272,10 +294,15 @@ function parseReceipt(lines, today) {
 
 // ---------- 분할 · 판별 ----------
 
+/** OCR 이 '원' 을 '윈'·'웬' 으로 읽은 경우(숫자 바로 뒤만) 바로잡는다 */
+function fixOcrWon(line) {
+  return line.replace(/(\d)\s*[윈웬](?=$|[\s(),.·|])/g, '$1원');
+}
+
 /** 토스 날짜 헤더 뒤 가까운 곳에 부호 있는 금액 줄이 있어야 토스 블록으로 본다(영수증의 날짜 줄 오인 방지) */
 function looksLikeToss(lines, i) {
   for (let j = i + 1; j < Math.min(lines.length, i + 14); j += 1) {
-    if (SIGNED_RE.test(lines[j]) || FOREIGN_AMT_RE.test(lines[j])) return true;
+    if (isSignedLine(lines[j])) return true;
     if (SMS_START_RE.test(lines[j])) return false;
   }
   return false;
@@ -367,7 +394,7 @@ function looksLikeReceipt(lines) {
  */
 export function parsePaste(text, { today, memberNames = [] } = {}) {
   if (!today) throw new Error('today 필요');
-  const lines = cleanText(text).split('\n').map((l) => l.replace(/\s+/g, ' ').trim());
+  const lines = cleanText(text).split('\n').map((l) => fixOcrWon(l.replace(/\s+/g, ' ').trim()));
   const candidates = [];
   const unparsed = [];
   const names = memberNames.map((n) => String(n || '').trim()).filter((n) => n.length >= 2);
