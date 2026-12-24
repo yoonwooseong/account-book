@@ -513,3 +513,21 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .rename-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); }
 .rename-names { min-width: 0; overflow-wrap: anywhere; }
 .rename-list .btn { flex: none; }
+
+/* ---------- QR 로 둘째 폰 연결 (B-043) ---------- */
+.qr-sheet { z-index: 65; } /* 최초 실행 화면(60) 위, 토스트(70) 아래 */
+.qr-share { text-align: center; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.qr-canvas { display: block; scroll-margin-bottom: 8px; margin: 0 auto; background: #fff; border-radius: 8px; pointer-events: none; }
+.qr-left { margin: 8px 0; font-size: 14px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.qr-off { display: flex; align-items: center; justify-content: center; min-height: 120px; max-width: 420px; margin: 0 auto; border: 1px dashed #b9c4bd; border-radius: 8px; }
+.qr-step { margin: 0 auto 6px; max-width: 420px; text-align: left; font-size: 14px; line-height: 1.4; word-break: keep-all; overflow-wrap: anywhere; }
+.qr-camera { margin: 4px auto 8px; max-width: 420px; padding: 8px 10px; border-radius: 10px; background: #fff4d6; color: #6b5200; font-weight: 700; line-height: 1.4; word-break: keep-all; }
+.qr-target { margin: 16px 0 0; padding: 12px; border-radius: 12px; background: #eaf4ee; display: flex; flex-direction: column; gap: 6px; line-height: 1.45; overflow-wrap: anywhere; }
+.qr-target strong { word-break: break-all; }
+.qr-target-plain { background: #fff4d6; }
+.qr-plain { font-weight: 700; color: var(--danger); word-break: keep-all; }
+.qr-hint { margin: 8px 0 0 !important; word-break: keep-all; }
+.qr-blocked { margin: 0 0 8px !important; word-break: keep-all; }
+.qr-open { margin-bottom: 4px; }
+.qr-connect { margin-top: 16px; }
+.qr-target + .sync-result { margin-top: 12px; }

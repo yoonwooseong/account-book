@@ -4,7 +4,7 @@
 // 암호화(Sprint 4): 원격에 vault.json 이 있으면 받을 때 풀고 올릴 때 잠근다. 맞는 키가 없으면(locked) 받지도 올리지도 않는다.
 // 토큰은 store.getConnection() → github.createClient 로만 전달되고, 여기서는 출력하지 않는다.
 import * as store from './store.js';
-import { createClient, GitHubError, MSG } from './github.js';
+import { createClient, testConnection, GitHubError, MSG } from './github.js';
 import { monthOf, nowIso, validateTransaction, validateSettings } from './model.js';
 import { SCHEMA_VERSION } from './version.js';
 import * as vault from './vault.js';
@@ -220,6 +220,7 @@ async function runOnce() {
   /** 이번 동기화에 쓸 키를 정한다. 반환: 키 | null(평문 리포). 암호화됐는데 맞는 키가 없으면 Locked */
   const resolveKey = async (listed, paths) => {
     let v = store.getVault();
+    if (!v && memVault && memVault.repo !== `${conn.owner}/${conn.repo}`) memVault = null; // 다른 탭이 리포를 바꿈
     if (!v && memVault) { // 다른 탭의 옛 값에 지워진 키 되살리기
       store.ensureVault(memVault);
       v = store.getVault();
@@ -480,6 +481,52 @@ export async function unlockVault(date, codeInput) {
   memVault = store.getVault();
   requestSync();
   return null;
+}
+
+// 새 폰을 쓰는 사람은 토큰·리포를 모른다 → 쉬운 말로, 할 일 하나만 적는다
+const RESCAN = '연결된 폰에서 QR 을 다시 띄워 찍어 주세요';
+const LINK_MSG = {
+  network: '인터넷 연결을 확인하고 연결을 다시 눌러 주세요',
+  server: '지금은 연결이 안 돼요. 잠시 뒤 연결을 다시 눌러 주세요',
+  ratelimit: '지금은 연결이 안 돼요. 잠시 뒤 연결을 다시 눌러 주세요',
+  public: '이 가계부는 누구나 볼 수 있는 상태라 연결하지 않았어요. 연결된 폰을 쓰는 분에게 알려 주세요',
+};
+/** kind 에 맞는 { error, retake }. 다시 찍어서 나아질 수 있는 오류에만 retake */
+const linkError = (kind) => (LINK_MSG[kind] ? { error: LINK_MSG[kind] } : { error: `연결하지 못했어요. ${RESCAN}`, retake: true });
+
+/**
+ * 새 폰: QR 에서 읽은 값으로 연결 (B-043). 리포와 결혼기념일을 먼저 확인하고, 모두 맞을 때만 기기에 한 번에 저장한 뒤 동기화를 시작한다.
+ * alive(): 사용자가 취소했으면 false. 반환 { readonly } | { error, retake?(QR 을 다시 찍어야 할 수 있음) }. 저장 실패는 StoreError
+ */
+export async function linkPhone({ conn, code, date, me }, alive) {
+  const before = store.getConnection();
+  const opts = { fetch: cfg.fetch || undefined, timeoutMs: cfg.timeoutMs };
+  const test = await testConnection(conn, opts);
+  if (!test.canSave) return linkError(test.kind);
+  let r;
+  try {
+    r = await createClient(conn, opts).getFile(vault.VAULT_PATH);
+  } catch (e) {
+    return linkError(e instanceof GitHubError ? e.kind : 'other');
+  }
+  if (!!r !== !!code) return { error: `가계부 설정이 바뀌었어요. ${RESCAN}`, retake: true };
+  let found = null;
+  if (r) {
+    const p = vault.parseVault(r.text);
+    if (p.error === 'version') return { error: '이 앱이 옛 버전이에요. 앱을 새로고침(업데이트)해 주세요' };
+    if (p.error) return { error: '가계부를 열지 못했어요. 연결된 폰을 쓰는 분에게 알려 주세요' };
+    const key = await vault.unlock(p.vault, date, code);
+    if (!key) return { error: '결혼기념일이 맞지 않아요. 다시 골라 주세요', retake: true };
+    found = { date, code, key, sha: r.sha };
+  }
+  if (!alive()) return { error: '' };
+  const now = store.getConnection();
+  if (now ? !sameConn(before, now) : before) return { error: '연결을 다시 눌러 주세요' };
+  store.linkDevice({ me, conn, vault: found }); // 실패하면 던진다: 이전 연결과 진행 중인 동기화는 그대로
+  cancel(); // 옛 연결로 진행 중인 동기화가 새 연결 상태를 건드리지 않게
+  memVault = store.getVault();
+  requestSync();
+  return { readonly: !!test.warning };
 }
 
 let vaultSig = '';

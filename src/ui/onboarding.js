@@ -1,6 +1,7 @@
 // B-006 최초 실행: "이 기기는 누가 쓰나요?"
 import { h } from './dom.js';
 import { DEVICE_USERS } from '../model.js';
+import { openJoin, safariNote } from './qrjoin.js';
 
 export function showOnboarding(ctx, onDone) {
   const settings = ctx.store.getSettings();
@@ -22,6 +23,11 @@ export function showOnboarding(ctx, onDone) {
           },
         }, settings.members[m].name)),
       ),
+      h('button', {
+        type: 'button', class: 'btn btn-block', 'data-qr-join': '',
+        onclick: () => openJoin(ctx, () => { overlay.remove(); onDone(); }),
+      }, '이미 쓰는 폰이 있어요 · QR 로 연결'),
+      safariNote(),
     ),
   );
   document.body.append(overlay);

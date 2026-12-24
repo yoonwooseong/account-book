@@ -1,8 +1,10 @@
 // 설정 > 동기화 (B-007, B-010). 리포·브랜치·토큰 입력, 연결 테스트·저장·해제, 상태, 도움말.
 import { h } from './dom.js';
-import { parseRepo, isValidBranch, maskToken, testConnection } from '../github.js';
+import { parseRepo, isValidBranch, maskToken, testConnection, MSG } from '../github.js';
 import { relativeTime, syncSummary } from './syncstatus.js';
 import { foldPanel, keepOpen, keepInput, dropDrafts } from './fold.js';
+import { joinBlock, openJoin } from './qrjoin.js';
+import { openShare, shareBlocked } from './qrshare.js';
 
 const TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new';
 
@@ -31,16 +33,18 @@ function helpBlock() {
         'Repository access 는 ', h('strong', null, 'Only select repositories'), ' 로 데이터 리포 1개만 고르고, ',
         'Permissions 의 ', h('strong', null, 'Contents: Read and write'), ' 를 켭니다. 만료는 1년을 권장해요. ',
         h('a', { href: TOKEN_URL, target: '_blank', rel: 'noopener noreferrer' }, '토큰 만들기 페이지 열기')),
-      li(h('strong', null, '두 번째 기기 등록'), ' — 같은 토큰을 그 기기의 앱(홈 화면에 추가한 앱) 안에서 직접 붙여 넣으세요. ',
-        'Safari 탭과 홈 화면 앱은 저장소가 따로라서, 홈 화면 앱에서 입력해야 해요. ',
-        '내역을 암호화했다면 저장 직후 아래 내역 암호화 칸에 결혼기념일과 코드도 한 번 입력하세요. ',
-        '메신저로 토큰이나 코드를 보내지 말고, 보냈다면 바로 지우세요.'),
+      li(h('strong', null, '두 번째 기기 등록'), ' — 연결된 폰에서 다른 폰 연결하기를 띄우고, 새 폰의 앱(홈 화면에 추가한 앱)에서 QR 로 연결을 눌러 찍으세요. ',
+        'Safari 탭과 홈 화면 앱은 저장소가 따로라서, 홈 화면 앱에서 연결해야 해요. ',
+        '직접 입력한다면 같은 토큰을 붙여 넣고, 암호화한 내역은 결혼기념일과 코드도 입력하세요. ',
+        '메신저로 QR 사진·토큰·코드를 보내지 말고, 보냈다면 바로 지우세요.'),
       li(h('strong', null, '내역 암호화'), ' — 켜면 GitHub 에는 암호문만 저장돼요. 결혼기념일과 코드를 모두 잊고 연결된 폰도 없으면 GitHub 데이터는 복구할 수 없어요. ',
         '암호화하기 전에 올린 내역은 GitHub 의 변경 기록(커밋)에 남아 있어요.'),
       li(h('strong', null, '코드를 잃어버렸다면'), ' — 먼저 두 폰의 설정 → 내역 암호화 → 코드 보기를 확인하세요. 어디에도 없지만 폰에 내역이 남아 있으면, 백업을 내보낸 뒤 ',
         h('strong', null, '새 비공개 리포'), '를 만들어(토큰 권한에도 추가) 여기서 리포를 바꾸고 암호화를 다시 시작하세요. 이 폰의 내역이 새 리포로 올라가요.'),
       li(h('strong', null, '폰 분실 · 토큰 유출 시'), ' — GitHub → Settings → Developer settings → Fine-grained tokens 에서 해당 토큰을 ',
         h('strong', null, 'Revoke'), ' → 새 토큰 발급 → 남은 기기에 새 토큰을 입력하세요. 데이터는 리포에 그대로 남고, 암호화 코드는 다시 입력하지 않아도 돼요.'),
+      li(h('strong', null, '연결 QR 사진이 새어 나갔을 때'), ' — QR 에는 토큰과 암호화 코드가 들어 있어요. 결혼기념일은 날짜를 하나씩 넣어 보면 몇 분이면 맞힐 수 있으니 내역도 볼 수 있다고 생각하세요. 토큰을 ',
+        h('strong', null, 'Revoke'), ' 하고 암호화 코드도 바꿔야 해요. 앱에는 코드만 바꾸는 기능이 아직 없어서, 위의 "코드를 잃어버렸다면" 처럼 새 비공개 리포로 옮겨 암호화를 다시 시작하세요. 이미 받아 간 내역은 막을 수 없어요.'),
       li(h('strong', null, '커밋 작성자'), ' — 두 기기가 같은 토큰을 쓰므로 GitHub 커밋 작성자는 한 사람으로 찍혀요. ',
         '누가 입력했는지는 앱의 입력자 기록(이 기기 사용자)으로 구분해요.'),
     ),
@@ -172,16 +176,33 @@ export function syncPanel(ctx) {
     );
   }
 
-  return foldPanel('sync', '동기화', syncSummary(ctx.sync.getStatus()),
-    h('p', { class: 'muted small' }, conn
-      ? `연결됨: ${conn.owner}/${conn.repo} (${conn.branch})`
-      : '비공개 GitHub 리포에 저장해 두 기기에서 함께 써요. 연결 전에는 이 기기에만 저장돼요.'),
-    info,
+  // 자주 쓰지 않는 직접 입력은 접어 둔다. 토큰을 고쳐야 할 때만 펼쳐서 보여 준다
+  const manual = keepOpen(h('details', { class: 'help' },
+    h('summary', null, conn ? '연결 정보 바꾸기' : '토큰을 직접 입력해서 연결'),
     field('sync-repo', '리포 (owner/repo)', repoIn),
     field('sync-branch', '브랜치', branchIn),
     field('sync-token', '토큰', tokenIn, conn ? h('p', { class: 'muted small token-mask' }, `저장된 토큰: ${maskToken(conn.token)}`) : null),
     result,
     h('div', { class: 'btn-row' }, testBtn, saveBtn),
+    conn ? h('button', { type: 'button', class: 'btn btn-block vault-back', 'data-qr-join': '', onclick: () => openJoin(ctx) }, '다른 폰의 QR 로 연결') : null,
+  ), 'sync-manual', !!conn && store.getSyncState().lastError === MSG.auth);
+
+  let share = null;
+  if (conn) {
+    const blocked = shareBlocked(store);
+    share = blocked
+      ? h('p', { class: 'muted small qr-blocked', 'data-qr-blocked': '' }, blocked)
+      : h('button', { type: 'button', class: 'btn btn-primary btn-block qr-open', 'data-qr-share': '', onclick: () => openShare(ctx) }, '다른 폰 연결하기');
+  }
+
+  return foldPanel('sync', '동기화', syncSummary(ctx.sync.getStatus()),
+    h('p', { class: 'muted small' }, conn
+      ? `연결됨: ${conn.owner}/${conn.repo} (${conn.branch})`
+      : '비공개 GitHub 리포에 저장해 두 기기에서 함께 써요. 연결 전에는 이 기기에만 저장돼요.'),
+    conn ? null : joinBlock(ctx),
+    info,
+    share,
+    manual,
     conn ? h('button', { type: 'button', class: 'btn btn-danger btn-block sync-disconnect', onclick: onDisconnect }, '연결 해제') : null,
     helpBlock(),
   );

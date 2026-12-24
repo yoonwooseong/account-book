@@ -14,7 +14,8 @@ export class ImageError extends Error {
 
 const DECODE_FAIL = '이 사진 형식을 읽지 못했어요(HEIC 등). 스크린샷이나 JPEG 사진으로 다시 골라 주세요';
 
-async function decode(file) {
+/** 사진 → 그릴 수 있는 이미지(EXIF 회전 반영). 실패하면 ImageError */
+export async function decode(file) {
   if (typeof createImageBitmap === 'function') {
     try {
       return await createImageBitmap(file, { imageOrientation: 'from-image' });

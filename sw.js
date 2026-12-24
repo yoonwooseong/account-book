@@ -7,6 +7,8 @@ const CACHE_NAME = `ab-shell-${CACHE_VERSION}`;
 // 기기 안 OCR 자원(vendor/ocr/, 약 42MB): 앱 셸과 분리된 캐시. 첫 사용 때 앱(ocr-local.js)이 채운다.
 // precache 하지 않고, APP_VERSION 이 올라가도 지우지 않는다. OCR 자원 버전이 바뀔 때만 이름을 바꾼다(ocr-local.js OCR_CACHE 와 같은 값).
 const OCR_CACHE = 'ab-ocr-v1';
+// QR 라이브러리(vendor/qr/, 약 0.3MB): 처음 쓸 때 여기서 받아 따로 보관한다. APP_VERSION 과 무관하고, 파일을 바꿀 때만 이름을 올린다.
+const QR_CACHE = 'ab-qr-v1';
 
 const SHELL = [
   './',
@@ -32,6 +34,10 @@ const SHELL = [
   './src/ui/vaultpanel.js',
   './src/ui/fold.js',
   './src/ui/rename.js',
+  './src/ui/qrshare.js',
+  './src/ui/qrjoin.js',
+  './src/qr/payload.js',
+  './src/qr/codec.js',
   './src/ui/aisettings.js',
   './src/ui/importview.js',
   './src/import/normalize.js',
@@ -76,7 +82,8 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(keys
-        .filter((k) => (k.startsWith('ab-shell-') && k !== CACHE_NAME) || (k.startsWith('ab-ocr-') && k !== OCR_CACHE))
+        .filter((k) => (k.startsWith('ab-shell-') && k !== CACHE_NAME) || (k.startsWith('ab-ocr-') && k !== OCR_CACHE)
+          || (k.startsWith('ab-qr-') && k !== QR_CACHE))
         .map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
@@ -98,6 +105,20 @@ self.addEventListener('fetch', (event) => {
       caches.open(OCR_CACHE)
         .then((c) => c.match(req, { ignoreSearch: true }))
         .then((hit) => hit || fetch(req)),
+    );
+    return;
+  }
+
+  // QR 라이브러리: 캐시 우선 → 없으면 받아서 넣어 둔다
+  if (url.pathname.startsWith(`${scope}vendor/qr/`)) {
+    event.respondWith(
+      caches.open(QR_CACHE).then(async (c) => {
+        const hit = await c.match(req, { ignoreSearch: true });
+        if (hit) return hit;
+        const res = await fetch(req);
+        if (res.ok) event.waitUntil(c.put(url.origin + url.pathname, res.clone()).catch(() => {}));
+        return res;
+      }),
     );
     return;
   }

@@ -204,7 +204,7 @@ function body(ctx, d) {
   if (v) {
     return [
       h('p', { class: 'vault-lead' }, '암호화됨'),
-      h('p', { class: 'muted small' }, 'GitHub 에는 암호문만 저장돼요. 새 폰에서는 토큰과 함께 결혼기념일·코드를 한 번 입력하세요.'),
+      h('p', { class: 'muted small' }, 'GitHub 에는 암호문만 저장돼요. 새 폰은 동기화 칸의 다른 폰 연결하기로 연결하세요.'),
       ...codeView(ctx, d, v),
     ];
   }

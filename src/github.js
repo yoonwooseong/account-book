@@ -249,17 +249,17 @@ export function createClient(conn, { fetch: fetchImpl, timeoutMs = 30000 } = {})
 }
 
 /**
- * 연결 테스트 (B-007). 반환 { ok, canSave, message, warning }
+ * 연결 테스트 (B-007). 반환 { ok, canSave, message, warning, kind? } — kind: 저장할 수 없는 이유('public' 또는 GitHubError.kind)
  * - ok: 200 + 비공개. canSave: 저장(동기화 시작) 허용 여부
  */
 export async function testConnection(conn, opts) {
   try {
     const info = await createClient(conn, opts).getRepo();
-    if (!info.private) return { ok: false, canSave: false, message: MSG.public, warning: null };
+    if (!info.private) return { ok: false, canSave: false, message: MSG.public, warning: null, kind: 'public' };
     const warning = info.permissions && info.permissions.push === false ? MSG.readonly : null;
     return { ok: true, canSave: true, message: MSG.ok, warning };
   } catch (e) {
     const message = e instanceof GitHubError ? e.message : MSG.other;
-    return { ok: false, canSave: false, message, warning: null };
+    return { ok: false, canSave: false, message, warning: null, kind: e instanceof GitHubError ? e.kind : 'other' };
   }
 }

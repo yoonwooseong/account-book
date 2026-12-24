@@ -864,8 +864,13 @@ export function pendingCount() {
  * 연결 저장. 다른 리포·브랜치로 바꾸거나 처음 연결하면 동기화 상태를 새로 만들고,
  * 이 기기의 모든 달을 dirty 로 표시한다(원격과 merge 후 push — 덮어쓰지 않음).
  */
-export function connect({ owner, repo, branch, token }) {
+export function connect(conn) {
   const d = getDevice();
+  applyConnection(d, conn);
+  writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
+}
+
+function applyConnection(d, { owner, repo, branch, token }) {
   const prev = isPlainObject(d.github) ? d.github : null;
   const same = prev && prev.owner === owner && prev.repo === repo && (prev.branch || 'main') === branch && prev.token;
   d.github = { owner, repo, branch, token };
@@ -879,6 +884,19 @@ export function connect({ owner, repo, branch, token }) {
     d.sync = sync;
     delete d.vault; // 키는 리포마다 다르다
   }
+}
+
+/**
+ * QR 연결: 사용자·연결·암호화 키를 한 번의 쓰기로 저장한다. 실패하면 StoreError 이고 이전 상태 그대로다.
+ * vault: { date, code, key, sha } | null(암호화하지 않은 리포)
+ */
+export function linkDevice({ me, conn, vault }) {
+  if (!DEVICE_USERS.includes(me)) throw new StoreError('이 폰을 쓰는 사람을 골라 주세요.');
+  const d = getDevice();
+  d.me = me;
+  applyConnection(d, conn);
+  d.sync = normSync(d.sync);
+  if (vault) applyVault(d, conn, vault);
   writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
 }
 
@@ -914,18 +932,20 @@ export function getVault() {
   };
 }
 
+function applyVault(d, conn, { date, code, key, sha = null, pending = null }) {
+  d.vault = { repo: repoName(conn), date, code, key, sha, pending };
+  d.vaultUsed = true;
+  d.sync.codeDropped = null;
+  d.sync.plainLeft = null;
+  if (sha) d.sync.vault = 'on';
+}
+
 /** 키 저장. 만들 때는 pending(올릴 내용), 잠금을 풀 때는 sha(확인한 vault.json) 를 함께 준다 */
-export function setVault({ date, code, key, sha = null, pending = null }) {
+export function setVault(v) {
   const conn = getConnection();
   if (!conn) throw new StoreError('동기화 연결을 먼저 해 주세요.');
-  writeDevice((d) => {
-    d.vault = { repo: repoName(conn), date, code, key, sha, pending };
-    d.vaultUsed = true;
-    d.sync.codeDropped = null;
-    d.sync.plainLeft = null;
-    if (sha) d.sync.vault = 'on';
-  });
-  assertSaved(key);
+  writeDevice((d) => applyVault(d, conn, v));
+  assertSaved(v.key);
 }
 
 const KEY_LOST_MSG = '암호화 코드를 이 기기에 저장하지 못해 암호화를 멈췄어요. 코드를 적어 둔 뒤 다시 시도해 주세요';
