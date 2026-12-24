@@ -39,6 +39,26 @@ export function normalizeMerchant(s) {
     .replace(/[^0-9a-z\uAC00-\uD7A3\u3131-\u318E]/g, '');
 }
 
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g;
+
+/** 이름 한 줄로 정리: 탭·줄바꿈 등 제어 문자 → 공백, 앞뒤 공백 제거 */
+export function cleanName(s) {
+  return String(s ?? '').replace(CONTROL, ' ').trim();
+}
+
+/**
+ * 같은 가게인지 가리는 키 (B-042, data-schema §6.5). 전각/반각·대소문자·공백·법인 표기 차이만 무시한다.
+ * normalizeMerchant 와 달리 괄호 안 글자와 기호를 남긴다: '가상페이(분식)' ≠ '가상페이(꽃집)'. 글자나 숫자가 없으면 ''.
+ */
+export function renameKey(s) {
+  let k = cleanName(s);
+  for (let prev = null; k !== prev;) { // 법인 표기를 떼고 남은 글자가 다시 법인 표기가 되는 경우까지 정리 → renameKey(k) === k
+    prev = k;
+    k = k.normalize('NFKC').toLowerCase().replace(/\s+/g, '').replace(/\((?:주|유|유한|합|사|재)\)|주식회사|유한회사/g, '');
+  }
+  return /[\p{L}\p{N}]/u.test(k) ? k : '';
+}
+
 /** 거래 importKey: 'YYYY-MM-DD|금액|정규화가맹점' (data-schema §2) */
 export function makeImportKey(date, amount, merchant) {
   return `${date}|${amount}|${normalizeMerchant(merchant)}`;

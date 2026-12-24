@@ -48,6 +48,12 @@ export function nowIso() {
   return new Date().toISOString();
 }
 
+/** 수정 시각으로 쓸 now. 상대 폰 시계가 빨라 prev 가 더 늦으면 prev 바로 뒤 (병합에서 이 수정이 지지 않게) */
+export function laterThan(prev, now) {
+  const p = Date.parse(prev);
+  return p >= Date.parse(now) && p < Date.UTC(9999, 0) ? new Date(p + 1).toISOString() : now;
+}
+
 export function monthOf(date) {
   return String(date).slice(0, 7);
 }
@@ -219,12 +225,13 @@ export function validateSettings(s, now = Date.now()) {
 
 // ---------- merge (data-schema §5) ----------
 
-/** 같은 id 두 레코드 중 이기는 쪽. updatedAt 큰 쪽, 같으면 updatedBy 사전순 큰 쪽, 그래도 같으면 a(로컬) */
+/** 같은 id 두 레코드 중 이기는 쪽. updatedAt 큰 쪽, 같으면 updatedBy 사전순 큰 쪽, 그래도 같으면 JSON 문자열 큰 쪽(양쪽 기기가 같은 결과) */
 export function pickNewer(a, b) {
   if (a.updatedAt !== b.updatedAt) return a.updatedAt > b.updatedAt ? a : b;
   const ab = a.updatedBy || '';
   const bb = b.updatedBy || '';
-  return ab >= bb ? a : b;
+  if (ab !== bb) return ab > bb ? a : b;
+  return JSON.stringify(a) >= JSON.stringify(b) ? a : b;
 }
 
 /**

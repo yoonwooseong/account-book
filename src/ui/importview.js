@@ -6,7 +6,7 @@ import {
 } from '../model.js';
 import { parsePaste, guessFromLine, tossLabel, MAX_PASTE } from '../import/parser.js';
 import {
-  buildReviewRows, canCheck, retypeRow, setRowCategory, selectionSummary, rowsToSave, FLAG_LABEL,
+  buildReviewRows, renameRow, canCheck, retypeRow, setRowCategory, selectionSummary, rowsToSave, FLAG_LABEL,
 } from '../import/review.js';
 import { analyzeImage, estimateCost, formatCost, MODELS, MAX_IMAGES, ClaudeError } from '../import/claude.js';
 import { analyzeImageGroq, formatGroqCost, GroqError } from '../import/groq.js';
@@ -16,6 +16,7 @@ import {
   releaseEngine as releaseOcr, OcrError, OCR_ENGINE, OCR_TOTAL_BYTES, OCR_TOTAL_MB,
 } from '../import/ocr-local.js';
 import { pickMethod } from '../import/method.js';
+import { originalNote, renameNotice, askRenamePast } from './rename.js';
 import { boxesToText } from '../import/ocr-lines.js';
 
 /** 네이티브 append 는 null 을 "null" 글자로 넣으므로 걸러서 붙인다 */
@@ -613,7 +614,7 @@ function categoryOptions(settings, row) {
   return list.map((c) => h('option', { value: c.id, selected: c.id === row.category }, `${c.icon} ${c.name}`));
 }
 
-function reviewRow(ctx, row, settings, onChange) {
+function reviewRow(ctx, row, settings, onChange, onRename) {
   const { store } = ctx;
   const id = row.key;
   const cb = h('input', { type: 'checkbox', id: `${id}-cb`, class: 'review-check' });
@@ -658,6 +659,7 @@ function reviewRow(ctx, row, settings, onChange) {
 
   cb.addEventListener('change', () => { row.checked = cb.checked && canCheck(row); sync(); onChange(); });
   merchant.addEventListener('input', () => { row.merchant = merchant.value; });
+  merchant.addEventListener('change', () => onRename(row));
   merchant.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); merchant.blur(); } });
   date.addEventListener('change', () => { row.date = date.value; sync(); onChange(); });
   date.addEventListener('input', () => { row.date = date.value; sync(); onChange(); });
@@ -706,6 +708,7 @@ function reviewRow(ctx, row, settings, onChange) {
       h('label', { for: `${id}-m`, class: 'visually-hidden' }, '가맹점·메모'),
       merchant,
     ),
+    originalNote(merchant, row.original),
     row.flags.length ? h('div', { class: 'review-flags' }, flagBadges(row)) : null,
     h('div', { class: 'review-line' },
       date,
@@ -718,7 +721,14 @@ function reviewRow(ctx, row, settings, onChange) {
   renderCats();
   renderMembers();
   sync();
-  return { el, sync, renderMembers };
+  const renderName = () => {
+    if (merchant.value !== row.merchant) {
+      merchant.value = row.merchant;
+      merchant.dispatchEvent(new Event('input')); // 원래 이름 줄 갱신
+    }
+    renderCats();
+  };
+  return { el, row, sync, renderMembers, renderName };
 }
 
 function renderReview(ctx, root) {
@@ -755,16 +765,21 @@ function renderReview(ctx, root) {
 
   const onSave = () => {
     if (session.busy) { ctx.toast('남은 사진을 읽는 중이에요. 끝난 뒤 저장하세요'); return; }
-    const { items, learn } = rowsToSave(rows);
+    if (document.activeElement) document.activeElement.blur(); // 아이폰은 버튼을 눌러도 입력 칸의 change 가 안 올 수 있다 → 고친 이름을 확정
+    const { items, learn, renames } = rowsToSave(rows);
     if (!items.length) { ctx.toast('저장할 거래를 선택해 주세요'); return; }
+    const before = store.getSettings();
     let res = null;
-    if (!ctx.safely(() => { res = store.saveImported(items, learn, { me }); })) return;
+    if (!ctx.safely(() => { res = store.saveImported(items, learn, { me, renames }); })) return;
     const top = Object.entries(res.byMonth).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? 1 : -1))[0][0];
     resetSession();
     session.draft = '';
-    ctx.toast(`${res.count}건 저장했어요`);
+    const notice = renameNotice(before, store.getSettings(), renames);
+    const past = askRenamePast(ctx, renames, me, res.ids);
     ctx.state.month = top;
     ctx.setTab('list');
+    if (past === null) return; // 저장소 오류 토스트를 남긴다
+    ctx.toast([`${res.count}건 저장했어요`, past ? `지난 ${past}건도 바꿨어요` : '', notice].filter(Boolean).join(' · '), notice ? { duration: 4500 } : {});
   };
 
   saveBtn.addEventListener('click', onSave); // Sprint 3 에서 연결이 빠져 있던 버그 수정(Sprint 3.5)
@@ -776,9 +791,14 @@ function renderReview(ctx, root) {
     ctx.render();
   };
 
+  const onRename = (row) => {
+    const changed = new Set(renameRow(rows, row, settings));
+    for (const c of comps) if (changed.has(c.row)) c.renderName();
+  };
+
   const list = h('ul', { class: 'review-list' });
   for (const r of rows) {
-    const c = reviewRow(ctx, r, settings, refresh);
+    const c = reviewRow(ctx, r, settings, refresh, onRename);
     comps.push(c);
     list.append(c.el);
   }

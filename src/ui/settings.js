@@ -5,6 +5,7 @@ import { APP_VERSION, SPRINT } from '../version.js';
 import { syncPanel, refreshSyncInfo } from './syncsettings.js';
 import { syncSummary } from './syncstatus.js';
 import { foldPanel, resetFolds, openFold, setFoldStatus, keepInput, setSaved } from './fold.js';
+import { renamePanel } from './rename.js';
 import { vaultPanel, vaultSummary, hasUnusedCode } from './vaultpanel.js';
 import { aiPanel, aiSummary } from './aisettings.js';
 
@@ -109,6 +110,7 @@ export function renderSettings(ctx, root) {
       h('p', { class: 'muted small' }, `1~${MEMBER_NAME_MAX}자. 바꿔도 기존 내역은 그대로 유지돼요.`),
       nameFields,
     ),
+    renamePanel(ctx),
     syncPanel(ctx),
     vaultPanel(ctx) || '',
     aiPanel(ctx),

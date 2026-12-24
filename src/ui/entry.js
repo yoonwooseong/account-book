@@ -5,7 +5,10 @@ import {
   todayLocal, daysAgoLocal, monthOf, isValidDate, formatMonthLabel, formatNumber,
   parseAmountInput, groupDigits, categoryUsage, sortCategories, recentTemplates,
 } from '../model.js';
-import { suggestCategory } from '../import/suggest.js';
+import { suggestCategory, ETC_CATEGORY } from '../import/suggest.js';
+import { originalName, renameChange, findRename } from '../import/rename.js';
+import { cleanName, renameKey } from '../import/normalize.js';
+import { originalNote, renameNotice, askRenamePast } from './rename.js';
 
 let openSheet = null;
 
@@ -35,6 +38,8 @@ export function openEntry(ctx, { tx = null, month = null, prefill = null } = {})
   const editing = !!tx;
   const allTx = store.getAllTransactions();
   const since = daysAgoLocal(30);
+
+  const original = tx ? originalName(tx) : ''; // 불러온 거래의 원래 이름 (직접 입력이면 '')
 
   const pre = !tx && prefill ? prefill : null;
   const form = {
@@ -225,28 +230,57 @@ export function openEntry(ctx, { tx = null, month = null, prefill = null } = {})
         amount,
         category: form.category,
         member: form.member,
-        memo: memoInput.value,
+        memo: cleanName(memoInput.value),
         fixed: fixedInput.checked,
       }, { me, originalMonth: editing ? month : null });
     });
     if (!ok || !saved) return;
-    learnFromManual(saved);
+    const before = store.getSettings();
+    const renames = renamesFrom(saved.memo, before);
+    const learned = learnFrom(saved, renames);
+    const notice = renameNotice(before, store.getSettings(), renames);
     const ym = monthOf(saved.date);
     close();
     const where = ym !== ctx.state.month ? `${formatMonthLabel(ym)}에 ` : '';
-    ctx.toast(`${where}${editing ? '수정했어요' : '저장했어요'}`);
+    const past = learned ? askRenamePast(ctx, renames, me) : 0;
     ctx.render();
+    if (past === null) return; // 저장소 오류 토스트를 남긴다
+    const parts = [`${where}${editing ? '수정했어요' : '저장했어요'}`, past ? `지난 ${past}건도 바꿨어요` : '', notice];
+    ctx.toast(parts.filter(Boolean).join(' · '), notice ? { duration: 4500 } : {});
   }
 
-  /** B-014: memo 가 있고 추천과 다른 카테고리를 골랐으면 가맹점 규칙으로 학습 (실패해도 거래 저장은 유지) */
-  function learnFromManual(t) {
-    if (!t.memo) return;
-    const sug = suggestCategory(store.getSettings(), t.memo, t.type);
-    if (sug.category === t.category) return;
+  /** 기억할 이름 변경. 고치기 전 메모가 원래 이름이거나 규칙이 붙인 이름일 때만 — 따로 적은 메모는 이름이 아니다 */
+  function renamesFrom(memo, settingsNow) {
+    if (!original || memo === (tx.memo || '').trim()) return [];
+    const rule = findRename(settingsNow, original);
+    if (![original, rule].includes((tx.memo || '').trim())) return [];
+    const change = renameChange(original, rule, memo);
+    // '가나상사 (1차 회식)' 처럼 원래 이름에 덧붙인 것은 그 거래만의 메모로 본다
+    if (!change || (change.name && renameKey(change.name).includes(renameKey(original)))) return [];
+    return [change];
+  }
+
+  /**
+   * B-014·B-042: 카테고리를 골랐거나 이름을 바꿨으면 원래 이름(직접 입력이면 메모)의 규칙으로 학습.
+   * 실패해도 거래 저장은 유지. 반환: 실패하지 않았는지
+   */
+  function learnFrom(t, renames) {
+    if (!t.memo) return true;
+    const merchant = original || t.memo;
+    const now = store.getSettings();
+    const renamed = renames.some((r) => r.name);
+    const exact = renamed || (!!original && !renames.length && !!findRename(now, original));
+    const keep = editing && t.category === tx.category && t.type === tx.type; // 카테고리를 직접 고르지 않음
+    const learn = [];
+    if (keep ? (renamed || !original) && t.category !== ETC_CATEGORY[t.type] : true) {
+      if (renamed || suggestCategory(now, merchant, t.type).category !== t.category) learn.push({ merchant, type: t.type, category: t.category, exact, keep });
+    }
     try {
-      store.learnRules([{ merchant: t.memo, type: t.type, category: t.category }], { me });
+      store.learnRules(learn, { me, renames });
+      return true;
     } catch (e) {
-      console.warn('[entry] 카테고리 규칙을 저장하지 못했어요', e && e.name);
+      console.warn('[entry] 규칙을 저장하지 못했어요', e && e.name);
+      return false;
     }
   }
 
@@ -308,6 +342,7 @@ export function openEntry(ctx, { tx = null, month = null, prefill = null } = {})
       h('div', { class: 'switch-row' }, fixedLabel, fixedInput),
       h('label', { for: 'memo', class: 'field-label' }, '메모 (선택)'),
       memoInput,
+      originalNote(memoInput, original),
       h('div', { class: 'sheet-actions' },
         saveBottom,
         editing ? h('button', { type: 'button', class: 'btn btn-danger btn-block', onclick: onDelete }, '삭제') : null,

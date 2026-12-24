@@ -1,7 +1,7 @@
 // B-014 가맹점 → 카테고리 추천 · 학습 규칙 (순수 함수).
 // 우선순위: ① settings.rules(학습) ② AI 추천 ③ 기본 사전 ④ type 별 기타
 import { TYPES, isIsoTime } from '../model.js';
-import { normalizeMerchant } from './normalize.js';
+import { normalizeMerchant, renameKey } from './normalize.js';
 import { MERCHANT_DICTIONARY } from './dictionary.js';
 
 export const RULES_MAX = 500;
@@ -23,16 +23,22 @@ export function validRules(settings) {
     && TYPES.includes(r.type) && typeof r.category === 'string' && r.category);
 }
 
-/** 학습 규칙 중 가장 긴 match (정규화 가맹점명이 match 를 포함) */
-export function matchRule(settings, merchant, type) {
+/** 이 가맹점에 적용할 규칙: exact 규칙(renameKey 가 완전히 같음)이 먼저, 없으면 정규화 가맹점명이 포함하는 가장 긴 match */
+function pickMatch(rules, merchant, type) {
   const norm = normalizeMerchant(merchant);
-  if (!norm) return null;
+  const key = renameKey(merchant);
   let best = null;
-  for (const r of validRules(settings)) {
-    if (r.type !== type || !norm.includes(r.match) || !categoryOk(settings, r.category, type)) continue;
-    if (!best || r.match.length > best.match.length) best = r;
+  for (const r of rules) {
+    if (r.type !== type) continue;
+    if (r.exact === true) {
+      if (key && r.match === key) return r;
+    } else if (norm.includes(r.match) && (!best || r.match.length > best.match.length)) best = r;
   }
   return best;
+}
+
+export function matchRule(settings, merchant, type) {
+  return pickMatch(validRules(settings).filter((r) => categoryOk(settings, r.category, type)), merchant, type);
 }
 
 export function matchDictionary(settings, merchant, type) {
@@ -69,7 +75,9 @@ function randomId() {
 }
 
 /**
- * 규칙 추가·갱신 (data-schema §6.4). learn = [{ merchant, type, category }]
+ * 규칙 추가·갱신 (data-schema §6.4). learn = [{ merchant, type, category, exact?, keep? }]
+ * exact: 이름을 바꾼 가게. 이름 규칙과 같은 단위(renameKey)로만 적용해 비슷한 이름의 다른 가게로 번지지 않게 한다.
+ * keep: 사용자가 직접 고른 카테고리가 아님 → 이미 적용되는 규칙이 있으면 그대로 두고, 없을 때만 추가한다.
  * 같은 match+type 이 있으면 category 갱신, 없으면 추가. 최대 500개(오래된 것부터 삭제).
  * 반환: 새 rules 배열(바뀐 게 없으면 null)
  */
@@ -77,15 +85,20 @@ export function upsertRules(rules, learn, { me, now }) {
   const list = (Array.isArray(rules) ? rules : []).map((r) => ({ ...r }));
   let changed = false;
   for (const l of learn) {
-    const match = normalizeMerchant(l.merchant);
+    const key = renameKey(l.merchant);
+    const own = key && list.find((r) => r && r.exact === true && !r.deleted && r.match === key && r.type === l.type);
+    const match = l.exact || own ? key : normalizeMerchant(l.merchant);
     if (!match || !TYPES.includes(l.type) || !l.category) continue;
-    const cur = list.find((r) => r && r.match === match && r.type === l.type);
+    if (l.keep && pickMatch(validRules({ rules: list }), l.merchant, l.type)) continue;
+    const cur = own || list.find((r) => r && r.match === match && r.type === l.type);
     if (cur) {
-      if (cur.category === l.category && !cur.deleted) continue;
+      if (cur.category === l.category && !cur.deleted && (own || !cur.exact)) continue;
       Object.assign(cur, { category: l.category, updatedAt: now, updatedBy: me });
+      if (cur.deleted && l.exact) cur.exact = true;
+      else if (!own) delete cur.exact;
       if (cur.deleted) { cur.deleted = false; delete cur.deletedAt; }
     } else {
-      list.push({ id: randomId(), match, type: l.type, category: l.category, updatedAt: now, updatedBy: me });
+      list.push({ id: randomId(), match, type: l.type, category: l.category, ...(l.exact ? { exact: true } : {}), updatedAt: now, updatedBy: me });
     }
     changed = true;
   }
@@ -95,13 +108,14 @@ export function upsertRules(rules, learn, { me, now }) {
 
 const ruleAt = (r) => (r && isIsoTime(r.updatedAt) ? r.updatedAt : '');
 
-/** 500개 초과 시 updatedAt 오래된 것(없으면 0 취급)부터 삭제. 남은 항목의 순서는 유지 */
-function capRules(list) {
+/** 500개 초과 시 updatedAt 오래된 것(없으면 0 취급)부터 삭제. 시각이 같으면 내용으로 갈라 두 폰이 같은 것을 버린다. 남은 항목의 순서는 유지 */
+export function capRules(list) {
   if (list.length <= RULES_MAX) return list;
   const order = list.map((r, i) => i).sort((a, b) => {
     const x = ruleAt(list[a]);
     const y = ruleAt(list[b]);
-    return x < y ? -1 : x > y ? 1 : a - b;
+    if (x !== y) return x < y ? -1 : 1;
+    return JSON.stringify(list[a]) < JSON.stringify(list[b]) ? -1 : 1;
   });
   const drop = new Set(order.slice(0, list.length - RULES_MAX));
   return list.filter((_, i) => !drop.has(i));
@@ -111,7 +125,7 @@ const ruleKey = (r) => (r && typeof r === 'object' && typeof r.match === 'string
   ? `${r.type}\u0000${r.match}` : null);
 
 /** 같은 키 두 규칙 중 이기는 쪽: updatedAt 큰 쪽(없으면 0) → updatedBy 큰 쪽 → JSON 문자열 큰 쪽(양쪽 기기가 같은 결과) */
-function pickRule(a, b) {
+export function pickRule(a, b) {
   const x = ruleAt(a);
   const y = ruleAt(b);
   if (x !== y) return x > y ? a : b;

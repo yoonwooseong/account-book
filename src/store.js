@@ -4,9 +4,10 @@ import { SCHEMA_VERSION } from './version.js';
 import { createDefaultSettings, DEFAULT_MEMBERS } from './categories.js';
 import {
   MEMBERS, DEVICE_USERS, MEMBER_NAME_MAX, charCount,
-  isValidMonth, monthOf, nowIso, validateTransaction, validateSettings, compareForStorage, mergeTransactions,
+  isValidMonth, monthOf, nowIso, laterThan, validateTransaction, validateSettings, compareForStorage, mergeTransactions,
 } from './model.js';
 import { upsertRules, mergeRules } from './import/suggest.js';
+import { upsertRenames, mergeRenames, originalName, renameTargets } from './import/rename.js';
 import { DEFAULT_GROQ_MODEL, isValidModelId } from './import/groq.js';
 
 const PREFIX = 'ab:v1:';
@@ -383,6 +384,11 @@ function finalizeFile(file) {
   return file;
 }
 
+/** 0.5.0 이하에서 불러온 거래는 이름을 바꾸기 전에 원래 이름을 남긴다 */
+function keepOriginal(tx, old) {
+  if (!old.importName && old.memo && originalName(old) === old.memo) tx.importName = old.memo;
+}
+
 function upsert(list, tx) {
   const i = list.findIndex((t) => t.id === tx.id);
   if (i >= 0) list[i] = tx;
@@ -419,6 +425,7 @@ export function saveTransaction(input, { me, originalMonth = null } = {}) {
     if (!old) throw new StoreError('수정할 거래를 찾지 못했어요. 화면을 새로고침해 주세요.');
     // 알 수 없는 필드는 보존, id/createdAt/createdBy/source/importKey 유지
     tx = { ...old, ...fields, updatedAt: now, updatedBy: me, deleted: false, deletedAt: null };
+    if (tx.memo !== old.memo) keepOriginal(tx, old);
     if (originalMonth !== ym) {
       oldFile.transactions = oldFile.transactions.map((t) => (
         t.id === old.id ? { ...t, deleted: true, deletedAt: now, updatedAt: now, updatedBy: me } : t
@@ -471,11 +478,11 @@ export function deleteTransaction(id, ym, { me } = {}) {
 
 /**
  * 검토 화면에서 고른 거래를 한 번에 저장한다. 하나라도 검증에 실패하면 아무것도 저장하지 않는다.
- * items: [{ date, type, amount, category, member, memo, fixed, importKey }]
- * learn: [{ merchant, type, category }] — 같은 배치로 settings.rules 갱신(updatedAt 갱신 → 동기화로 전파)
- * 반환 { count, byMonth: { 'YYYY-MM': n }, rulesChanged }
+ * items: [{ date, type, amount, category, member, memo, fixed, importKey, importName(원래 이름) }]
+ * learn: [{ merchant, type, category, exact?, keep? }], renames: [{ original, name }] — 같은 배치로 settings.rules·renames 갱신(updatedAt 갱신 → 동기화로 전파)
+ * 반환 { count, byMonth: { 'YYYY-MM': n }, rulesChanged, ids: 저장한 거래 id[] }
  */
-export function saveImported(items, learn = [], { me } = {}) {
+export function saveImported(items, learn = [], { me, renames = [] } = {}) {
   if (!DEVICE_USERS.includes(me)) throw new StoreError('이 기기 사용자를 먼저 선택해 주세요.');
   if (!Array.isArray(items) || items.length === 0) throw new StoreError('저장할 거래를 선택해 주세요.');
   const now = nowIso();
@@ -501,6 +508,7 @@ export function saveImported(items, learn = [], { me } = {}) {
       deletedAt: null,
       importKey: typeof it.importKey === 'string' ? it.importKey : null,
     };
+    if (it.importName) tx.importName = String(it.importName);
     const err = validateTransaction(tx);
     if (err) throw new StoreError(`${String(it.date)} ${String(it.memo || '')}: ${err}`);
     const ym = monthOf(tx.date);
@@ -516,35 +524,81 @@ export function saveImported(items, learn = [], { me } = {}) {
     entries.push([TX_PREFIX + ym, finalizeFile(file)]);
     dirty.push([txPath(ym), changes.get(ym)]);
   }
-  const rulesChanged = pushRulesEntry(entries, dirty, learn, me, now);
+  const rulesChanged = pushRulesEntry(entries, dirty, learn, renames, me, now);
   entries.push(dirtyEntry(dirty));
   writeBatch(entries);
   emitLocal();
-  return { count: items.length, byMonth, rulesChanged };
+  return { count: items.length, byMonth, rulesChanged, ids: [...changes.values()].flat() };
 }
 
-function pushRulesEntry(entries, dirty, learn, me, now) {
-  if (!Array.isArray(learn) || learn.length === 0) return false;
+function pushRulesEntry(entries, dirty, learn, renames, me, now) {
+  if (!learn.length && !renames.length) return false;
   const s = getSettings();
-  const next = upsertRules(s.rules, learn, { me, now });
-  if (!next) return false;
-  s.rules = next;
+  const rules = upsertRules(s.rules, learn, { me, now });
+  const names = upsertRenames(s.renames, renames, { me, now });
+  if (!rules && !names) return false;
+  if (rules) s.rules = rules;
+  if (names) s.renames = names;
   s.updatedAt = now;
   entries.push([KEY_SETTINGS, s]);
   dirty.push([SETTINGS_PATH, [SETTINGS_PENDING_ID]]);
   return true;
 }
 
-/** 수동 입력에서 memo·카테고리로 규칙 학습. learn = [{ merchant, type, category }]. 반환: 바뀌었는지 */
-export function learnRules(learn, { me } = {}) {
+/** 거래 입력·수정에서 카테고리(learn)와 이름(renames) 규칙 학습. 형식은 saveImported 와 같음. 반환: 바뀌었는지 */
+export function learnRules(learn, { me, renames = [] } = {}) {
   if (!DEVICE_USERS.includes(me)) return false;
   const entries = [];
   const dirty = [];
-  if (!pushRulesEntry(entries, dirty, learn, me, nowIso())) return false;
+  if (!pushRulesEntry(entries, dirty, learn, renames, me, nowIso())) return false;
   entries.push(dirtyEntry(dirty));
   writeBatch(entries);
   emitLocal();
   return true;
+}
+
+// ---------- 거래처 이름 바꾸기 (B-042) ----------
+
+export function deleteRename(from, { me } = {}) {
+  return learnRules([], { me, renames: [{ original: from, name: null }] });
+}
+
+/** 함께 바꿀 수 있는 과거 내역을 이름별로 [{ from, to, count }]. renames = [{ original, name, prev }], skip = 제외할 거래 id */
+export function previewRenamePast(renames, skip = []) {
+  const out = new Map();
+  for (const [t, to] of renameTargets(getAllTransactions(), renames, skip)) {
+    const from = t.memo.trim();
+    const k = `${from}\u0000${to}`;
+    if (!out.has(k)) out.set(k, { from, to, count: 0 });
+    out.get(k).count += 1;
+  }
+  return [...out.values()];
+}
+
+/** 과거 내역의 이름을 한 번에 바꾼다. 여러 달이어도 한 배치라 실패하면 모두 그대로다. skip = 제외할 거래 id. 반환: 바꾼 건수 */
+export function renamePast(renames, { me, skip = [] } = {}) {
+  if (!DEVICE_USERS.includes(me)) throw new StoreError('이 기기 사용자를 먼저 선택해 주세요.');
+  const entries = [];
+  const dirty = [];
+  let count = 0;
+  for (const ym of listMonths()) {
+    const file = getMonthFile(ym);
+    const targets = renameTargets(file.transactions, renames, skip);
+    if (!targets.size) continue;
+    for (const [t, name] of targets) {
+      keepOriginal(t, t);
+      // 지금 시각 대신 이전 값 + 1ms: 옛 사본은 이기고, 상대 폰이 따로 고치거나 지운 내용에는 진다
+      Object.assign(t, { memo: name, updatedAt: laterThan(t.updatedAt, t.updatedAt), updatedBy: me });
+    }
+    entries.push([TX_PREFIX + ym, finalizeFile(file)]);
+    dirty.push([txPath(ym), [...targets.keys()].map((t) => t.id)]);
+    count += targets.size;
+  }
+  if (!count) return 0;
+  entries.push(dirtyEntry(dirty));
+  writeBatch(entries);
+  emitLocal();
+  return count;
 }
 
 // ---------- AI 사진 인식 설정 (B-030, device.ai · 기기 전용 비밀값) ----------
@@ -708,7 +762,10 @@ export function applyBackup(parsed) {
     const incomingAt = String(parsed.settings.updatedAt || '');
     const localAt = String((local && local.updatedAt) || '');
     if (!local || incomingAt > localAt) {
-      entries.push([KEY_SETTINGS, { ...parsed.settings, schemaVersion: SCHEMA_VERSION }]);
+      const next = { ...parsed.settings, schemaVersion: SCHEMA_VERSION };
+      const names = mergeRenames(local && local.renames, next.renames); // 지운 규칙이 옛 백업으로 되살아나지 않게
+      if (names.length || next.renames) next.renames = names;
+      entries.push([KEY_SETTINGS, next]);
       changes.push([SETTINGS_PATH, [SETTINGS_PENDING_ID]]);
       settingsUpdated = true;
     }
@@ -1058,7 +1115,7 @@ export function markPushed(path, sha, sentText, { encrypted = false } = {}) {
 
 /**
  * 검증된 원격 settings 적용 (파일 단위 LWW, data-schema §6).
- * 단, 학습 규칙(rules)은 어느 쪽을 채택하든 규칙 키(match+type) 단위로 병합한다(Sprint 3 리뷰 🟡-1).
+ * 단, 학습 규칙(rules)과 거래처 이름(renames)은 어느 쪽을 채택하든 규칙 키 단위로 병합한다(Sprint 3 리뷰 🟡-1).
  * 병합 결과가 원격과 다르면 settings 를 push 대상으로 표시한다.
  * force(이 기기의 첫 연결) 이면 updatedAt 과 상관없이 원격 채택 (Sprint 1 리뷰 🟢-1).
  * 반환 { adopted, needsPush }
@@ -1072,12 +1129,15 @@ export function applyRemoteSettings(remote, sha, { force = false } = {}) {
   d.sync.sha[SETTINGS_PATH] = sha;
   const remoteRules = Array.isArray(remote.rules) ? remote.rules : [];
   const merged = mergeRules(local ? local.rules : [], remoteRules);
-  const rulesDiffer = JSON.stringify(merged) !== JSON.stringify(remoteRules);
+  const names = mergeRenames(local && local.renames, remote.renames);
+  const namesDiffer = (s) => JSON.stringify(names) !== JSON.stringify(Array.isArray(s.renames) ? s.renames : []);
+  const rulesDiffer = JSON.stringify(merged) !== JSON.stringify(remoteRules) || namesDiffer(remote);
   const bump = (at) => { const n = nowIso(); return n > at ? n : at; };
   if (force || !local || remoteAt >= localAt) {
     const next = { ...remote, schemaVersion: SCHEMA_VERSION };
     if (rulesDiffer) {
       next.rules = merged;
+      if (namesDiffer(remote)) next.renames = names;
       next.updatedAt = bump(remoteAt);
     }
     const same = local && JSON.stringify({ ...local, schemaVersion: SCHEMA_VERSION }) === JSON.stringify(next);
@@ -1092,8 +1152,10 @@ export function applyRemoteSettings(remote, sha, { force = false } = {}) {
   }
   addDirty(d.sync, SETTINGS_PATH, [SETTINGS_PENDING_ID]);
   const localRules = Array.isArray(local.rules) ? local.rules : [];
-  if (JSON.stringify(merged) !== JSON.stringify(localRules)) {
-    writeBatch([[KEY_SETTINGS, { ...local, rules: merged, updatedAt: bump(localAt) }], [KEY_DEVICE, d]]);
+  if (JSON.stringify(merged) !== JSON.stringify(localRules) || namesDiffer(local)) {
+    const next = { ...local, rules: merged, updatedAt: bump(localAt) };
+    if (namesDiffer(local)) next.renames = names;
+    writeBatch([[KEY_SETTINGS, next], [KEY_DEVICE, d]]);
     return { adopted: true, needsPush: true };
   }
   writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
