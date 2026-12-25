@@ -70,17 +70,21 @@ export function groupLines(boxes) {
   return lines.sort((a, b) => (a.top + a.bottom) - (b.top + b.bottom));
 }
 
-/** 글자 상자 → 텍스트 (parsePaste 입력) */
-export function boxesToText(boxes) {
+/** 글자 상자 → [{ text, y(세로 가운데) }]. 문단 사이의 빈 줄은 text '' */
+export function layoutLines(boxes) {
   const lines = groupLines(boxes);
-  if (!lines.length) return '';
   const unit = median(lines.map((l) => l.bottom - l.top));
   const out = [];
   lines.forEach((ln, i) => {
-    if (i > 0 && unit > 0 && ln.top - lines[i - 1].bottom > unit * PARAGRAPH_GAP) out.push('');
-    out.push(ln.text);
+    if (i > 0 && unit > 0 && ln.top - lines[i - 1].bottom > unit * PARAGRAPH_GAP) out.push({ text: '', y: ln.top });
+    out.push({ text: ln.text, y: (ln.top + ln.bottom) / 2 });
   });
-  return out.join('\n');
+  return out;
+}
+
+/** 글자 상자 → 텍스트 (parsePaste 입력) */
+export function boxesToText(boxes) {
+  return layoutLines(boxes).map((l) => l.text).join('\n');
 }
 
 /** PaddleOCR 결과 items([{ poly, text, score }]) → 글자 상자[] */

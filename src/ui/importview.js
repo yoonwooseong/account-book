@@ -17,7 +17,8 @@ import {
 } from '../import/ocr-local.js';
 import { pickMethod } from '../import/method.js';
 import { originalNote, renameNotice, askRenamePast } from './rename.js';
-import { boxesToText } from '../import/ocr-lines.js';
+import { screenFromBoxes, screenFromCandidates, stitchPhotos, flagOverlaps } from '../import/stitch.js';
+import { readVideo, isVideo, VideoError } from '../import/video.js';
 
 /** 네이티브 append 는 null 을 "null" 글자로 넣으므로 걸러서 붙인다 */
 const add = (el, ...kids) => el.append(...kids.flat().filter((k) => k != null && k !== false));
@@ -30,8 +31,9 @@ const session = {
   source: 'paste',
   costText: '',
   methodText: '', // 결과 화면 상단 '어떤 방식으로 인식했는지'
+  notice: '', // 이어 붙인 캡쳐 안내(오류가 아님)
   errors: [],
-  busy: null, // { done, total, ac, text, percent }
+  busy: null, // { done, total, ac, text, percent, what('사진'|'영상'|'사진과 영상') }
   failed: null, // { message, files, action: 'local'|'retry', settings } — 실패 시 [기기 안에서 인식]/[다시 시도] 버튼용(사진은 메모리에만)
   leftover: null, // { files, numbers, label } — 검토 화면에서 못 읽은/남은 사진을 기기 안에서 이어 읽기(사진은 메모리에만)
   appendSeq: 0, // 이어 읽은 행의 key 접두사(행 id 중복 방지)
@@ -54,6 +56,7 @@ function resetSession() {
   session.unparsed = [];
   session.costText = '';
   session.methodText = '';
+  session.notice = '';
   session.errors = [];
   session.failed = null;
   session.leftover = null;
@@ -66,7 +69,7 @@ export function hasPendingReview() {
 /** 불러오기 화면을 떠나도 되는지 (검토 중이면 확인). true 면 떠남 */
 export function confirmLeaveImport() {
   if (session.busy) {
-    if (!window.confirm('사진을 읽는 중이에요. 취소하고 나갈까요?')) return false;
+    if (!window.confirm(`${session.busy.what}을 읽는 중이에요. 취소하고 나갈까요?`)) return false;
     session.busy.ac.abort();
     session.busy = null;
     return true;
@@ -93,6 +96,7 @@ function setReview(ctx, candidates, unparsed, extra = {}) {
   session.source = extra.source || 'paste';
   session.costText = extra.costText || '';
   session.methodText = extra.methodText || '';
+  session.notice = extra.notice || '';
   session.errors = extra.errors || [];
 }
 
@@ -116,6 +120,7 @@ const METHOD_TEXT = {
   groq: 'Groq 무료 AI로 인식',
   claude: 'Claude AI로 인식',
   local: '기기 안에서 인식(사진이 밖으로 나가지 않았어요)',
+  video: '영상은 기기 안에서 인식(밖으로 나가지 않았어요)',
 };
 
 // ---------- 입력 화면 ----------
@@ -218,6 +223,15 @@ function methodHint(ctx) {
   return online ? '이 브라우저는 자동 인식을 지원하지 않아요. 찍은 사진의 글자를 복사해 붙여 넣으세요.' : '오프라인에서는 붙여넣기를 이용하세요';
 }
 
+/** 영상 안내 한 줄. AI 로 읽는 설정이면 영상은 보내지 않는다는 것과 처음 받을 양도 알린다 */
+function videoHint(ctx) {
+  const ai = ctx.store.getAi();
+  const m = pickMethod(ai, { online: isOnline(), localSupported: localSupported(), localDownloaded: !!ai.local.downloadedAt });
+  const base = '내역이 많으면 화면 녹화로 천천히 훑은 영상을 고르세요. 한 번에 이어 붙여 드려요.';
+  if ((m !== 'groq' && m !== 'claude') || !localSupported()) return base;
+  return `${base} 영상은 기기 안에서만 읽어요${ai.local.downloadedAt ? '' : `(처음 한 번 약 ${OCR_TOTAL_MB}MB 를 받아요)`}.`;
+}
+
 function photoPanel(ctx) {
   const status = h('p', { class: 'sync-result', 'aria-live': 'polite', 'data-photo-status': '' });
   const camera = h('button', {
@@ -227,7 +241,7 @@ function photoPanel(ctx) {
   const pick = h('button', {
     type: 'button', class: 'btn btn-block', disabled: !!session.busy, 'data-photo-pick': '',
     onclick: () => openCamera(ctx, { capture: false }),
-  }, `사진·캡쳐 고르기 (최대 ${MAX_IMAGES}장)`);
+  }, `사진·영상 고르기 (최대 ${MAX_IMAGES}개)`);
   const cancel = h('button', {
     type: 'button', class: 'btn btn-block', hidden: !session.busy, 'data-photo-cancel': '',
     onclick: () => { if (session.busy) session.busy.ac.abort(); },
@@ -235,10 +249,12 @@ function photoPanel(ctx) {
   const progress = h('progress', { class: 'photo-progress', max: '100', hidden: !session.busy, 'data-photo-progress': '' });
   const failed = session.failed;
   const methodEl = h('p', { class: 'muted small photo-method' }, methodHint(ctx));
+  const videoEl = h('p', { class: 'muted small', 'data-video-hint': '' }, videoHint(ctx));
   const panel = h('section', { class: 'panel', id: 'photo-panel', 'data-photo-panel': '' },
     h('h2', { class: 'panel-title' }, '사진으로 자동 입력'),
     h('p', { class: 'muted small', 'data-photo-hint': '' }, '영수증·토스 거래내역·카드 문자 캡쳐를 찍거나 고르면 바로 읽어서 목록으로 보여 드려요.'),
     h('div', { class: 'btn-col' }, camera, pick),
+    videoEl,
     progress,
     status,
     cancel,
@@ -246,14 +262,14 @@ function photoPanel(ctx) {
       h('p', { class: 'field-error' }, failed.message),
       failed.files && failed.files.length > 0 && localSupported() ? h('button', {
         type: 'button', class: 'btn btn-primary btn-block', 'data-photo-fallback': '',
-        onclick: () => { const files = failed.files; session.failed = null; runPhotos(ctx, files, 'local'); },
+        onclick: () => { const files = failed.files; session.failed = null; runPhotos(ctx, files, failed.method || 'local'); },
       }, failed.action === 'retry' ? '다시 시도' : '기기 안에서 인식') : null,
       failed.settings ? h('button', { type: 'button', class: 'btn btn-block', onclick: () => ctx.openAiSettings() }, '설정 열기') : null,
     ) : null,
     methodEl,
   );
   if (session.busy) renderBusy(status, progress, cancel);
-  checkLocalCache(ctx, methodEl);
+  checkLocalCache(ctx, methodEl, videoEl);
   return panel;
 }
 
@@ -262,12 +278,12 @@ function photoPanel(ctx) {
  * 설정 화면을 열지 않아도 불러오기 화면에서 바로 맞춰진다.
  */
 let cacheCheck = null;
-function checkLocalCache(ctx, methodEl) {
+function checkLocalCache(ctx, methodEl, videoEl) {
   if (cacheCheck || session.busy || !ctx.store.getAi().local.downloadedAt) return;
   cacheCheck = isOcrDownloaded().then((has) => {
     if (!has && !session.busy && ctx.store.getAi().local.downloadedAt) {
       ctx.safely(() => ctx.store.setAi({ local: { engine: null, downloadedAt: null, bytes: 0 } }));
-      if (methodEl.isConnected) methodEl.textContent = methodHint(ctx);
+      if (methodEl.isConnected) { methodEl.textContent = methodHint(ctx); videoEl.textContent = videoHint(ctx); }
     }
   }).catch(() => {}).finally(() => { cacheCheck = null; });
 }
@@ -315,7 +331,7 @@ function picker(capture) {
   if (pickers[k]) return pickers[k];
   const el = document.createElement('input');
   el.type = 'file';
-  el.accept = 'image/*';
+  el.accept = capture ? 'image/*' : 'image/*,video/*';
   if (capture) el.setAttribute('capture', 'environment'); // 아이폰 후면 카메라 바로 실행
   else el.multiple = true;
   el.className = 'visually-hidden';
@@ -334,10 +350,10 @@ function picker(capture) {
 
 /** 카메라(capture=true) 또는 앨범 열기. 반드시 탭 핸들러 안에서 동기 호출(iOS) */
 export function openCamera(ctx, { capture = true } = {}) {
-  if (session.busy) { ctx.toast('사진을 읽는 중이에요. 끝난 뒤 다시 시도하세요'); return; }
+  if (session.busy) { ctx.toast(`${session.busy.what}을 읽는 중이에요. 끝난 뒤 다시 시도하세요`); return; }
   // 찍기 전에 확인(confirm 은 동기라 click 은 여전히 같은 탭 처리 안) — Sprint 3 리뷰 🟢-2
   if (session.rows && session.rows.length) {
-    if (!window.confirm(`검토 중인 ${session.rows.length}건이 사라져요. 새 사진으로 시작할까요?`)) return;
+    if (!window.confirm(`검토 중인 ${session.rows.length}건이 사라져요. 새로 시작할까요?`)) return;
     session.confirmedNew = true;
   }
   pickerCtx = ctx;
@@ -354,18 +370,20 @@ function handlePhotos(ctx, files) {
   const confirmed = session.confirmedNew;
   session.confirmedNew = false;
   if (!confirmed && session.rows && session.rows.length) {
-    if (!window.confirm(`검토 중인 ${session.rows.length}건이 사라져요. 새 사진으로 시작할까요?`)) return;
+    if (!window.confirm(`검토 중인 ${session.rows.length}건이 사라져요. 새로 시작할까요?`)) return;
   }
   if (session.rows) resetSession();
   session.failed = null;
   if (ctx.state.tab !== 'import') ctx.goImport();
   if (ctx.state.tab !== 'import') return;
-  const imgs = files.filter((f) => !f.type || f.type.startsWith('image/'));
-  if (!imgs.length) { ctx.toast('사진 파일만 올릴 수 있어요'); return; }
+  const imgs = files.filter((f) => !f.type || f.type.startsWith('image/') || isVideo(f));
+  if (!imgs.length) { ctx.toast('사진이나 영상 파일만 올릴 수 있어요'); return; }
   const ai = ctx.store.getAi();
   const method = pickMethod(ai, { online: isOnline(), localSupported: localSupported(), localDownloaded: !!ai.local.downloadedAt });
   if (method === 'livetext') {
-    showLiveTextFallback(ctx, imgs[0], isOnline() ? '이 브라우저는 자동 인식을 지원하지 않아요. 글자를 복사해 붙여 넣으세요' : '오프라인에서는 붙여넣기를 이용하세요');
+    const photo = imgs.find((f) => !isVideo(f));
+    if (!photo) { ctx.toast(isOnline() ? '이 브라우저에서는 영상을 읽을 수 없어요. 캡쳐나 붙여넣기를 이용하세요' : '오프라인에서는 붙여넣기를 이용하세요', { type: 'error', duration: 5000 }); return; }
+    showLiveTextFallback(ctx, photo, isOnline() ? '이 브라우저는 자동 인식을 지원하지 않아요. 글자를 복사해 붙여 넣으세요' : '오프라인에서는 붙여넣기를 이용하세요');
     return;
   }
   runPhotos(ctx, imgs, method);
@@ -405,15 +423,14 @@ async function ensureLocalData(ctx, job) {
   return true;
 }
 
-/** 사진 1장 → 후보 (방식별) */
+/** 사진 1장 → 화면 { rows, loose, unparsed, candidates } + usage (방식별) */
 async function recognizeOne(ctx, file, method, env) {
   const { ai, settings, names, today, signal } = env;
   if (method === 'local') {
     const bmp = await prepareBitmap(file);
+    const { width } = bmp; // 넘기고 나면 0 이 된다
     const boxes = await ocrRecognize(bmp, { signal });
-    const text = boxesToText(boxes);
-    const res = parsePaste(text, { today, memberNames: names });
-    return { candidates: res.candidates, unparsed: res.unparsed, usage: null };
+    return { ...screenFromBoxes(boxes, { today, memberNames: names, width }), usage: null };
   }
   const img = await prepareImage(file);
   if (signal.aborted) throw new OcrError('aborted', '');
@@ -421,7 +438,22 @@ async function recognizeOne(ctx, file, method, env) {
   const r = method === 'groq'
     ? await analyzeImageGroq({ ...common, apiKey: ai.groq.apiKey, model: ai.groq.model })
     : await analyzeImage({ ...common, apiKey: ai.apiKey, model: ai.model });
-  return { candidates: r.candidates, unparsed: [], usage: r.usage };
+  for (const c of r.candidates) if (c.kind === 'toss') tossLabel(c, names);
+  return { ...screenFromCandidates(r.candidates), usage: r.usage };
+}
+
+/** 영상 1개 → 이어 붙인 후보. 인식 방식 설정과 관계없이 항상 기기 안에서만 읽는다 */
+async function recognizeVideo(ctx, file, env, job, head) {
+  if (!localSupported()) throw new OcrError('unsupported_video', '이 브라우저에서는 영상을 읽을 수 없어요. 캡쳐를 이용하세요');
+  job.preparing = true;
+  await ensureLocalData(ctx, job);
+  job.preparing = false;
+  return readVideo(file, {
+    today: env.today, memberNames: env.names, signal: env.signal, list: `v${job.done}-`,
+    onProgress: (p) => setBusy(p.phase === 'scan'
+      ? { text: `${head}영상을 훑는 중… ${Math.round(p.ratio * 100)}%`, percent: p.ratio * 20 }
+      : { text: `${head}기기 안에서 읽는 중… ${Math.min(p.done + 1, p.total)}/${p.total}화면 · ${p.found}건 찾음`, percent: 20 + (p.done / p.total) * 80 }),
+  });
 }
 
 const STOP_CODES = ['key', 'forbidden', 'offline', 'no_key', 'network', 'rate', 'model_gone', 'unsupported', 'download', 'storage', 'declined'];
@@ -449,12 +481,14 @@ async function runPhotos(ctx, files, method, opts = {}) {
   const env = { ai, settings, names: memberNames(settings), today: todayLocal(), signal: null };
   const ac = new AbortController();
   env.signal = ac.signal;
-  const job = { done: 0, total: list.length, ac, text: '', percent: null };
+  const movies = list.filter(isVideo).length;
+  const what = !movies ? '사진' : movies === list.length ? '영상' : '사진과 영상';
+  const job = { done: 0, total: list.length, ac, text: '', percent: null, what };
   session.busy = job;
   if (ctx.state.tab === 'import') ctx.render();
   const label = method === 'local' ? '기기 안에서 읽는 중' : 'AI 가 읽는 중';
-  const all = [];
-  const unparsed = [];
+  const photos = []; // 사진마다 읽은 화면. 겹치는 캡쳐는 모두 읽은 뒤 한 번에 이어 붙인다
+  const videos = []; // 영상마다 이어 붙인 후보
   const errors = [];
   const leftover = []; // AI 로 못 읽은 사진(오류·0건) + 멈춘 뒤 남은 사진 → 기기 안에서 이어 읽기 후보
   const leftNums = [];
@@ -463,20 +497,24 @@ async function runPhotos(ctx, files, method, opts = {}) {
   let stopErr = null;
   let prepFailed = false; // 기기 안 인식 데이터 받기(준비) 단계 실패
   try {
-    if (method === 'local') await ensureLocalData(ctx, job);
+    if (method === 'local') { job.preparing = true; await ensureLocalData(ctx, job); job.preparing = false; }
     for (let i = 0; i < list.length; i += 1) {
       if (ac.signal.aborted) break;
       job.done = i;
-      setBusy({ text: list.length > 1 ? `${label}… ${i + 1}/${list.length}` : `${label}…`, percent: null });
+      const video = isVideo(list[i]);
+      setBusy({ text: video ? '영상을 여는 중…' : list.length > 1 ? `${label}… ${i + 1}/${list.length}` : `${label}…`, percent: null });
       try {
+        if (video) {
+          const r = await recognizeVideo(ctx, list[i], env, job, list.length > 1 ? `${numOf(i)}번째 ` : '');
+          analyzed += 1;
+          videos.push(r);
+          errors.push(...r.notes);
+          continue;
+        }
         const r = await recognizeOne(ctx, list[i], method, env);
         analyzed += 1;
         if (r.usage) { usage.input += r.usage.input; usage.output += r.usage.output; }
-        for (const c of r.candidates) {
-          if (method !== 'local' && c.kind === 'toss') tossLabel(c, env.names);
-          all.push(c);
-        }
-        unparsed.push(...r.unparsed);
+        photos.push(r);
         if (!r.candidates.length) {
           errors.push(`${numOf(i)}번째 사진: 거래를 찾지 못했어요`);
           leftover.push(list[i]);
@@ -484,8 +522,11 @@ async function runPhotos(ctx, files, method, opts = {}) {
         }
       } catch (e) {
         if (ac.signal.aborted || (e && e.code === 'aborted')) break;
-        const known = e && (e instanceof ClaudeError || e instanceof GroqError || e instanceof OcrError || e.name === 'ImageError');
-        errors.push(`${numOf(i)}번째 사진: ${known ? e.message : '알 수 없는 오류가 났어요'}`);
+        if (job.preparing) throw e;
+        const known = e && (e instanceof VideoError || e instanceof ClaudeError || e instanceof GroqError || e instanceof OcrError || e.name === 'ImageError');
+        const text = known ? e.message : '알 수 없는 오류가 났어요';
+        errors.push(video ? (list.length > 1 ? `${numOf(i)}번째 영상: ${text}` : text) : `${numOf(i)}번째 사진: ${text}`);
+        if (video) continue; // 다시 해도 같은 결과이고, 사진의 성패와는 무관하다
         leftover.push(list[i]);
         leftNums.push(numOf(i));
         // 키·권한·한도·연결 오류는 다음 사진도 같은 결과라 멈춘다 → 남은 사진도 이어 읽기 후보
@@ -502,19 +543,29 @@ async function runPhotos(ctx, files, method, opts = {}) {
       stopErr = e instanceof OcrError ? e : new OcrError('failed', '기기 안 인식을 준비하지 못했어요');
       prepFailed = true;
     }
+    // 사진은 AI 로 읽었고 영상용 데이터만 못 받았다 → 검토 화면에서 이어 읽을 수 있게 남긴다
+    if (prepFailed && method !== 'local') {
+      errors.push(stopErr.message);
+      for (let j = job.done; j < list.length; j += 1) { leftover.push(list[j]); leftNums.push(numOf(j)); }
+    }
   } finally {
-    if (method === 'local') releaseOcr(); // 아이폰 메모리 반환(다음 사진 때 다시 시작)
+    if (method === 'local' || list.some(isVideo)) releaseOcr(); // 아이폰 메모리 반환(다음 사진 때 다시 시작)
   }
   const aborted = ac.signal.aborted;
   if (session.busy !== job) return; // 화면을 떠나며 취소함 → 결과 버림
   session.busy = null;
+  const joined = stitchPhotos(photos);
+  // 겹친 줄이 조용히 사라진 것처럼 보이지 않게 알린다
+  const notice = joined.joined ? `겹친 캡쳐 ${joined.joined}장을 이어 붙였어요. 두 번 나온 ${joined.merged}줄은 한 번만 넣었어요` : '';
+  const all = [...flagOverlaps([joined.candidates, ...videos.map((v) => v.candidates)])].flat();
+  const unparsed = [...joined.unparsed, ...videos.flatMap((v) => v.unparsed)];
   const backToInput = () => { setBusy({}); if (ctx.state.tab === 'import') ctx.render(); };
 
-  if (append) { finishAppend(ctx, { all, unparsed, errors, aborted, stopErr, prepFailed, list, numbers, method }); return; }
+  if (append) { finishAppend(ctx, { all, unparsed, errors, aborted, stopErr, prepFailed, list, numbers, method, what, notice }); return; }
 
   let costText = '';
-  if (analyzed && method === 'groq') costText = formatGroqCost(usage);
-  else if (analyzed && method === 'claude') costText = `이번 분석 비용: ${formatCost(estimateCost(usage, ai.model))}`;
+  if (photos.length && method === 'groq') costText = formatGroqCost(usage);
+  else if (photos.length && method === 'claude') costText = `이번 분석 비용: ${formatCost(estimateCost(usage, ai.model))}`;
   if (aborted && !all.length) {
     ctx.toast('취소했어요');
     backToInput();
@@ -524,12 +575,14 @@ async function runPhotos(ctx, files, method, opts = {}) {
     const msg = stopErr ? stopErr.message : (errors[0] || '거래를 찾지 못했어요');
     // AI 경로는 오류 종류·0건과 상관없이 [기기 안에서 인식] 1탭(🟡-1). 자동으로 넘어가지는 않는다(사진이 어디로 갈지 사용자가 고름)
     // 기기 안 데이터 받기 실패는 [다시 시도] 1탭(🟡-3) — 같은 사진으로 이어 받고 바로 인식
-    const aiFail = method !== 'local';
-    const retry = method === 'local' && prepFailed && !(stopErr && stopErr.code === 'unsupported');
+    const stills = list.filter((f) => !isVideo(f)); // 영상은 이미 기기 안에서 읽어 봤다
+    const aiFail = method !== 'local' && !prepFailed && stills.length > 0;
+    const retry = prepFailed && !(stopErr && stopErr.code === 'unsupported');
     session.failed = {
       message: msg,
-      files: aiFail || retry ? list : null,
+      files: retry ? list : aiFail ? stills : null,
       action: retry ? 'retry' : 'local',
+      method: retry ? method : 'local',
       settings: !!(stopErr && ['key', 'forbidden', 'model_gone', 'no_key'].includes(stopErr.code)),
     };
     const hasButton = (aiFail || retry) && localSupported();
@@ -537,9 +590,10 @@ async function runPhotos(ctx, files, method, opts = {}) {
     backToInput();
     return;
   }
-  if (aborted) errors.push('남은 사진은 취소했어요');
-  else if (stopErr && list.length > analyzed + 1) errors.push('남은 사진은 읽지 않았어요');
-  const extra = { source: method === 'local' ? 'ocr' : 'ai', costText, errors, methodText: METHOD_TEXT[method] };
+  if (aborted) errors.push(list.some(isVideo) ? '취소해서 읽은 데까지만 보여 드려요' : '남은 사진은 취소했어요');
+  else if (stopErr && !prepFailed && list.length > analyzed + 1) errors.push('남은 사진은 읽지 않았어요');
+  const how = [photos.length || !videos.length ? METHOD_TEXT[method] : null, videos.length && !(photos.length && method === 'local') ? METHOD_TEXT.video : null].filter(Boolean).join(' · ');
+  const extra = { source: method === 'local' ? 'ocr' : 'ai', costText, errors, methodText: how, notice };
   setReview(ctx, all, unparsed, extra);
   // 🟡-2: AI 로 못 읽은/남은 사진은 검토 화면에서 1탭으로 기기 안에서 이어 읽는다
   if (method !== 'local' && !aborted && leftover.length && localSupported()) {
@@ -550,7 +604,7 @@ async function runPhotos(ctx, files, method, opts = {}) {
     };
   }
   if (ctx.state.tab !== 'import') {
-    ctx.toast('사진을 다 읽었어요. 불러오기에서 확인하세요', { duration: 3500 });
+    ctx.toast(`${what}을 다 읽었어요. 불러오기에서 확인하세요`, { duration: 3500 });
     return;
   }
   window.scrollTo(0, 0);
@@ -558,7 +612,7 @@ async function runPhotos(ctx, files, method, opts = {}) {
 }
 
 /** 이어 읽은 결과를 지금 검토 행 뒤에 붙인다(사용자가 고친 기존 행은 그대로) */
-function finishAppend(ctx, { all, unparsed, errors, aborted, stopErr, prepFailed, list, numbers, method }) {
+function finishAppend(ctx, { all, unparsed, errors, aborted, stopErr, prepFailed, list, numbers, method, what, notice }) {
   const rerender = () => { if (ctx.state.tab === 'import') ctx.render(); };
   if (!session.rows) return; // 그사이 저장·처음으로
   if (aborted && !all.length && !unparsed.length) {
@@ -589,12 +643,13 @@ function finishAppend(ctx, { all, unparsed, errors, aborted, stopErr, prepFailed
   }
   if (aborted) notes.push('남은 사진은 취소했어요');
   session.errors = [...notes, ...errors];
+  if (notice) session.notice = notice;
   const LOCAL_NOTE = '남은 사진은 기기 안에서 인식';
   if (!prepFailed && !session.methodText.includes(LOCAL_NOTE)) {
     session.methodText = session.methodText ? `${session.methodText} · ${LOCAL_NOTE}` : METHOD_TEXT[method];
   }
   if (ctx.state.tab !== 'import') {
-    ctx.toast('사진을 다 읽었어요. 불러오기에서 확인하세요', { duration: 3500 });
+    ctx.toast(`${what}을 다 읽었어요. 불러오기에서 확인하세요`, { duration: 3500 });
     return;
   }
   rerender();
@@ -625,7 +680,7 @@ function reviewRow(ctx, row, settings, onChange, onRename) {
   const date = h('input', { id: `${id}-d`, class: 'input review-date', type: 'date', value: row.date, 'aria-label': '날짜' });
   const amount = h('input', {
     id: `${id}-a`, class: 'input review-amount', type: 'text', inputmode: 'numeric', autocomplete: 'off', enterkeyhint: 'done',
-    value: row.amount != null ? groupDigits(String(row.amount)) : '', placeholder: '금액', 'aria-label': '금액(원)',
+    value: row.amount != null ? groupDigits(String(row.amount)) : '', placeholder: row.flags.includes('foreign') ? '원화 금액' : '금액', 'aria-label': '금액(원)',
   });
   const typeSel = h('select', { class: 'input review-select review-type', 'aria-label': '구분' },
     TYPES.map((t) => h('option', { value: t, selected: row.type === t }, TYPE_LABEL[t])));
@@ -657,7 +712,9 @@ function reviewRow(ctx, row, settings, onChange, onRename) {
     amount.classList.toggle('input-error', amount.value.trim() !== '' && row.amount == null);
   }
 
-  cb.addEventListener('change', () => { row.checked = cb.checked && canCheck(row); sync(); onChange(); });
+  // 외화 행은 원화 금액만 비어 있다 → 넣으면 바로 선택된다(직접 체크를 만지면 그대로 둔다)
+  let fillToCheck = row.amount == null && row.flags.every((f) => f === 'foreign');
+  cb.addEventListener('change', () => { fillToCheck = false; row.checked = cb.checked && canCheck(row); sync(); onChange(); });
   merchant.addEventListener('input', () => { row.merchant = merchant.value; });
   merchant.addEventListener('change', () => onRename(row));
   merchant.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); merchant.blur(); } });
@@ -666,6 +723,7 @@ function reviewRow(ctx, row, settings, onChange, onRename) {
   amount.addEventListener('input', () => {
     const r = parseAmountInput(amount.value);
     row.amount = r.ok ? r.value : null;
+    if (fillToCheck) row.checked = canCheck(row);
     sync();
     onChange();
   });
@@ -679,7 +737,11 @@ function reviewRow(ctx, row, settings, onChange, onRename) {
     cancelBox = h('div', { class: 'review-cancel' });
     const renderCancel = () => {
       clear(cancelBox);
-      if (!row.originalDeleted) cancelBox.append(h('p', { class: 'muted small' }, '취소 문자는 저장하지 않아요. 원거래가 있으면 삭제하세요.'));
+      if (!row.originalDeleted) {
+        cancelBox.append(h('p', { class: 'muted small' }, row.kind === 'card_list'
+          ? `취소된 결제라 저장하지 않아요.${row.cancelOriginal ? ' 전에 저장한 내역이면 삭제하세요.' : ''}`
+          : '취소 문자는 저장하지 않아요. 원거래가 있으면 삭제하세요.'));
+      }
       if (row.originalDeleted) {
         cancelBox.append(h('p', { class: 'muted small' }, '원거래를 삭제했어요'));
       } else if (row.cancelOriginal) {
@@ -817,6 +879,7 @@ function renderReview(ctx, root) {
       ),
     ),
     session.methodText ? h('p', { class: 'review-method' }, session.methodText) : null,
+    session.notice ? h('p', { class: 'review-method', 'data-joined': '' }, session.notice) : null,
     session.costText ? h('p', { class: 'muted small review-cost' }, session.costText) : null,
     session.errors.length ? h('ul', { class: 'review-errors' }, session.errors.map((e) => h('li', { class: 'field-error' }, e))) : null,
     leftoverBox(ctx),

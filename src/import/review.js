@@ -71,7 +71,7 @@ export function markDuplicates(cands, existing, settings = null) {
     const key = makeImportKey(c.date, c.amount, c.merchant);
     const hit = keys.has(key)
       || live.some((t) => t.amount === c.amount && dayDiff(t.date, c.date) <= 1 && namePairs(c, t, settings).some(([a, b]) => merchantMatch(a, b)))
-      || prev.some((p) => sameish(p, c));
+      || prev.some((p) => !(c.list && p.list === c.list) && sameish(p, c)); // 이어 붙인 한 목록 안에서는 이미 다른 줄로 구분했다
     if (hit && !c.flags.includes('duplicate')) c.flags.push('duplicate');
     prev.push(c);
   }
