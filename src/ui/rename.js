@@ -1,11 +1,10 @@
-// B-042 거래처 이름 바꾸기 화면 조각: 원래 이름 표시, 알림 문구, 과거 내역 질문, 설정 목록
+// B-042 거래처 이름 바꾸기 화면 조각: 원래 이름 표시, 알림 문구, 설정 목록
 import { h } from './dom.js';
 import { foldPanel } from './fold.js';
 import { findRename, listRenames } from '../import/rename.js';
 
-const short = (s) => { const c = [...s]; return c.length > 20 ? `${c.slice(0, 20).join('')}…` : s; };
-const arrow = (from, to) => `"${short(from)}" → "${short(to)}"`;
-const LINES_MAX = 5;
+export const short = (s) => { const c = [...s]; return c.length > 20 ? `${c.slice(0, 20).join('')}…` : s; };
+export const arrow = (from, to) => `"${short(from)}" → "${short(to)}"`;
 
 /** 이름 칸 아래 작은 줄. 지금 값이 원래 이름과 다를 때만 보인다 */
 export function originalNote(input, original) {
@@ -35,19 +34,6 @@ export function renameNotice(before, after, renames) {
   return undone ? `"${short(undone.original)}" 이름 바꾸기를 지웠어요` : '';
 }
 
-/** 이미 저장한 뒤, 같은 이름의 과거 내역도 바꿀지 1회 묻는다. skip = 방금 저장한 거래 id. 반환: 바꾼 건수. 바꾸다 실패하면 null(오류 토스트가 떠 있음) */
-export function askRenamePast(ctx, renames, me, skip = []) {
-  const groups = ctx.store.previewRenamePast(renames, skip);
-  const n = groups.reduce((s, g) => s + g.count, 0);
-  if (!n) return 0;
-  const lines = groups.slice(0, LINES_MAX).map((g) => `${arrow(g.from, g.to)}${groups.length > 1 ? ` ${g.count}건` : ''}`);
-  if (groups.length > LINES_MAX) lines.push(`외 ${groups.length - LINES_MAX}가지`);
-  if (!window.confirm(`저장했어요. 지난 ${n.toLocaleString('ko-KR')}건도 바꿀까요?\n\n${lines.join('\n')}`)) return 0;
-  let done = null;
-  ctx.safely(() => { done = ctx.store.renamePast(renames, { me, skip }); });
-  return done;
-}
-
 export function renamePanel(ctx) {
   const { store } = ctx;
   const list = listRenames(store.getSettings());
@@ -57,10 +43,19 @@ export function renamePanel(ctx) {
     ctx.toast('지웠어요');
     ctx.render();
   };
-  return foldPanel('renames', '거래처 이름', { text: list.length ? `${list.length}개` : '없음' },
+  const follow = h('input', {
+    type: 'checkbox', id: 'follow-cat', class: 'switch', checked: store.getFollowCategory(),
+    onchange: () => {
+      if (!ctx.safely(() => store.setFollowCategory(follow.checked))) follow.checked = store.getFollowCategory();
+    },
+  });
+  return foldPanel('renames', '거래처 이름·카테고리', { text: list.length ? `${list.length}개` : '없음' },
+    h('div', { class: 'switch-row' },
+      h('label', { for: 'follow-cat', class: 'switch-label' }, '카테고리도 이름이 같으면 함께 바꾸기'), follow),
+    h('p', { class: 'muted small' }, '켜 두면 카테고리를 하나 고칠 때 이름이 같은 줄도 바뀌고, 다음에 불러올 때도 그 카테고리로 채워요. 끄면 고친 내역만 바뀌어요. 이 폰에만 적용돼요.'),
     h('p', { class: 'muted small' }, list.length
       ? '불러올 때 자동으로 바꾸는 이름이에요. 지워도 저장된 내역은 그대로예요.'
-      : '불러온 내역의 이름을 바꿔 저장하면 여기에 기억돼요.'),
+      : '이름을 바꿔 저장할 때 "다음부터도 적용"을 누르면 여기에 기억돼요.'),
     list.length ? h('ul', { class: 'rename-list' }, list.map((r) => h('li', null,
       h('span', { class: 'rename-names' }, h('span', { class: 'muted' }, r.name), ' → ', h('strong', null, r.to)),
       h('button', { type: 'button', class: 'btn btn-small', 'aria-label': `${r.name} 삭제`, onclick: () => remove(r) }, '삭제')))) : null,

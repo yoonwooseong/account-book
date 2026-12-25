@@ -7,7 +7,7 @@ import {
   isValidMonth, monthOf, nowIso, laterThan, validateTransaction, validateSettings, compareForStorage, mergeTransactions,
 } from './model.js';
 import { upsertRules, mergeRules } from './import/suggest.js';
-import { upsertRenames, mergeRenames, originalName, renameTargets } from './import/rename.js';
+import { upsertRenames, mergeRenames, originalName, renameTargets, categoryTargets } from './import/rename.js';
 import { DEFAULT_GROQ_MODEL, isValidModelId } from './import/groq.js';
 
 const PREFIX = 'ab:v1:';
@@ -563,32 +563,40 @@ export function deleteRename(from, { me } = {}) {
   return learnRules([], { me, renames: [{ original: from, name: null }] });
 }
 
-/** 함께 바꿀 수 있는 과거 내역을 이름별로 [{ from, to, count }]. renames = [{ original, name, prev }], skip = 제외할 거래 id */
-export function previewRenamePast(renames, skip = []) {
+/** 저장된 거래 중 함께 바꿀 것 Map(거래 → 바꿀 값). renames 는 renameTargets, cats 는 categoryTargets 형식 */
+function pastPatches(transactions, { renames = [], cats = [] }, skip) {
   const out = new Map();
-  for (const [t, to] of renameTargets(getAllTransactions(), renames, skip)) {
-    const from = t.memo.trim();
-    const k = `${from}\u0000${to}`;
-    if (!out.has(k)) out.set(k, { from, to, count: 0 });
-    out.get(k).count += 1;
+  for (const [t, memo] of renameTargets(transactions, renames, skip)) out.set(t, { memo });
+  if (!cats.length) return out;
+  const all = getSettings().categories;
+  const fixedDefault = (id) => !!(all.find((c) => c.id === id) || {}).fixedDefault;
+  for (const [t, category] of categoryTargets(transactions, cats, skip)) {
+    const patch = { ...out.get(t), category };
+    if (!!t.fixed === fixedDefault(t.category)) patch.fixed = fixedDefault(category); // 고정 여부를 따로 고르지 않은 거래
+    out.set(t, patch);
   }
-  return [...out.values()];
+  return out;
 }
 
-/** 과거 내역의 이름을 한 번에 바꾼다. 여러 달이어도 한 배치라 실패하면 모두 그대로다. skip = 제외할 거래 id. 반환: 바꾼 건수 */
-export function renamePast(renames, { me, skip = [] } = {}) {
+/** 이름·카테고리를 함께 바꿀 수 있는 지난 내역 건수. skip = 제외할 거래 id */
+export function previewPast(what, skip = []) {
+  return pastPatches(getAllTransactions(), what, skip).size;
+}
+
+/** 지난 내역의 이름·카테고리를 한 번에 바꾼다. 여러 달이어도 한 배치라 실패하면 모두 그대로다. 반환: 바꾼 건수 */
+export function changePast(what, { me, skip = [] } = {}) {
   if (!DEVICE_USERS.includes(me)) throw new StoreError('이 기기 사용자를 먼저 선택해 주세요.');
   const entries = [];
   const dirty = [];
   let count = 0;
   for (const ym of listMonths()) {
     const file = getMonthFile(ym);
-    const targets = renameTargets(file.transactions, renames, skip);
+    const targets = pastPatches(file.transactions, what, skip);
     if (!targets.size) continue;
-    for (const [t, name] of targets) {
-      keepOriginal(t, t);
+    for (const [t, patch] of targets) {
+      if ('memo' in patch) keepOriginal(t, t);
       // 지금 시각 대신 이전 값 + 1ms: 옛 사본은 이기고, 상대 폰이 따로 고치거나 지운 내용에는 진다
-      Object.assign(t, { memo: name, updatedAt: laterThan(t.updatedAt, t.updatedAt), updatedBy: me });
+      Object.assign(t, patch, { updatedAt: laterThan(t.updatedAt, t.updatedAt), updatedBy: me });
     }
     entries.push([TX_PREFIX + ym, finalizeFile(file)]);
     dirty.push([txPath(ym), [...targets.keys()].map((t) => t.id)]);
@@ -599,6 +607,17 @@ export function renamePast(renames, { me, skip = [] } = {}) {
   writeBatch(entries);
   emitLocal();
   return count;
+}
+
+/** 카테고리를 고칠 때 이름이 같은 내역도 따라가게 할지 (이 기기 설정, 기본 켬) */
+export function getFollowCategory() {
+  return getDevice().followCategory !== false;
+}
+
+export function setFollowCategory(on) {
+  const d = getDevice();
+  d.followCategory = !!on;
+  writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
 }
 
 // ---------- AI 사진 인식 설정 (B-030, device.ai · 기기 전용 비밀값) ----------

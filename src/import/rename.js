@@ -112,3 +112,20 @@ export function renameTargets(transactions, renames, skip = []) {
   }
   return out;
 }
+
+/**
+ * 카테고리를 함께 바꿀 거래 Map(거래 → 새 카테고리). cats = [{ names, type, from: [고치기 전 카테고리], to }]
+ * 지금 보이는 이름(메모)과 구분이 같고, 카테고리가 고치기 전 값 그대로인 것만. 따로 고쳐 둔 거래는 건드리지 않는다.
+ */
+export function categoryTargets(transactions, cats, skip = []) {
+  const list = cats.map((c) => ({ ...c, keys: new Set(c.names.map(renameKey).filter(Boolean)) }));
+  const skipped = new Set(skip);
+  const out = new Map();
+  for (const t of transactions) {
+    if (t.deleted || skipped.has(t.id)) continue;
+    const key = renameKey(t.memo);
+    const c = key && list.find((x) => x.type === t.type && x.keys.has(key) && x.from.includes(t.category));
+    if (c && c.to !== t.category) out.set(t, c.to);
+  }
+  return out;
+}

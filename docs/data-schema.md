@@ -311,6 +311,7 @@ merge(local, remote):
 - 기기 전용 정보만 바뀌었으므로 `schemaVersion` 은 1 그대로. 이전 버전 device 에 `sync` 가 없거나 필드가 빠져 있으면 빈 값으로 보정한다(마이그레이션 불필요).
 - `vault`, `sync.enc`, `sync.vault`, `vaultLaterAt` (Sprint 4): §11.
 - **연결 해제** 시 `github`, `sync`, `vault` 를 통째로 지운다(로컬 거래·설정은 유지).
+- `followCategory` (Sprint 5, B-045 · v0.8.1, 선택): `false` 면 카테고리를 고쳐도 이름이 같은 내역에 퍼뜨리지 않고 규칙으로 배우지도 않는다. 없으면 켜짐. 이 기기에만 저장(동기화·백업 제외).
 - `ai` (Sprint 3, B-030 · 선택 기능): `enabled`(boolean, 기본 false), `apiKey`(사용자 본인 Claude API 키, 없으면 필드 없음), `model`(`claude-haiku-5-5` 기본 \| `claude-sonnet-5-5`, 그 밖의 값은 기본값으로 보정), `consentAt`(처음 켤 때 전송 동의 시각 ISO, 없으면 null).
   - `apiKey` 는 GitHub 토큰과 같은 규칙: device(`SECRET_KEYS`) 에만 있으므로 백업·데이터 리포·격리본·로그·URL·오류 메시지에 들어가지 않는다. `x-api-key` 헤더로 `https://api.anthropic.com` 요청에만 붙는다. 연결 해제(GitHub)와 무관하게 유지되고, "키 삭제" 시 `apiKey` 제거 + `enabled:false`.
   - device 가 손상되면 §10 규칙대로 키도 버려진다(다시 입력). 기기 전용이라 **schemaVersion 1 유지**.

@@ -514,6 +514,23 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .rename-names { min-width: 0; overflow-wrap: anywhere; }
 .rename-list .btn { flex: none; }
 
+/* ---------- 저장한 뒤 묻기 (B-045) ---------- */
+.ask-back { position: fixed; inset: 0; z-index: 55; display: flex; align-items: flex-end; justify-content: center; background: rgba(0, 0, 0, .4); }
+.ask { width: 100%; max-width: 480px; max-height: 85%; overflow-y: auto; background: var(--surface); border-radius: 18px 18px 0 0; padding: 18px 16px calc(16px + env(safe-area-inset-bottom)); }
+.ask-title { margin: 4px 0 10px; font-size: 17px; font-weight: 700; }
+.ask-row { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 15px; }
+.ask-row[hidden] { display: none; }
+.ask-row > span { min-width: 0; overflow-wrap: anywhere; }
+p.ask-row { overflow-wrap: anywhere; }
+.ask-row input { flex: none; width: 22px; height: 22px; accent-color: var(--brand); }
+#follow-cat { flex: none; }
+.switch-row + .muted { margin-top: 8px; }
+.ask:focus { outline: none; }
+.ask-other > span { white-space: pre-line; }
+.ask-past { border-top: 1px solid var(--line); }
+.ask-actions { display: flex; gap: 8px; margin-top: 12px; }
+.ask-actions .btn { flex: 1; }
+
 /* ---------- QR 로 둘째 폰 연결 (B-043) ---------- */
 .qr-sheet { z-index: 65; } /* 최초 실행 화면(60) 위, 토스트(70) 아래 */
 .qr-share { text-align: center; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }

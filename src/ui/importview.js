@@ -6,7 +6,7 @@ import {
 } from '../model.js';
 import { parsePaste, guessFromLine, tossLabel, MAX_PASTE } from '../import/parser.js';
 import {
-  buildReviewRows, renameRow, canCheck, retypeRow, setRowCategory, selectionSummary, rowsToSave, FLAG_LABEL,
+  buildReviewRows, renameRow, canCheck, retypeRow, pickCategory, selectionSummary, rowsToSave, FLAG_LABEL,
 } from '../import/review.js';
 import { analyzeImage, estimateCost, formatCost, MODELS, MAX_IMAGES, ClaudeError } from '../import/claude.js';
 import { analyzeImageGroq, formatGroqCost, GroqError } from '../import/groq.js';
@@ -16,7 +16,8 @@ import {
   releaseEngine as releaseOcr, OcrError, OCR_ENGINE, OCR_TOTAL_BYTES, OCR_TOTAL_MB,
 } from '../import/ocr-local.js';
 import { pickMethod } from '../import/method.js';
-import { originalNote, renameNotice, askRenamePast } from './rename.js';
+import { originalNote } from './rename.js';
+import { finishSave, splitLearn } from './remember.js';
 import { screenFromBoxes, screenFromCandidates, stitchPhotos, flagOverlaps } from '../import/stitch.js';
 import { readVideo, isVideo, VideoError } from '../import/video.js';
 
@@ -669,7 +670,7 @@ function categoryOptions(settings, row) {
   return list.map((c) => h('option', { value: c.id, selected: c.id === row.category }, `${c.icon} ${c.name}`));
 }
 
-function reviewRow(ctx, row, settings, onChange, onRename) {
+function reviewRow(ctx, row, settings, onChange, onRename, onCategory) {
   const { store } = ctx;
   const id = row.key;
   const cb = h('input', { type: 'checkbox', id: `${id}-cb`, class: 'review-check' });
@@ -730,7 +731,7 @@ function reviewRow(ctx, row, settings, onChange, onRename) {
   amount.addEventListener('blur', () => { if (row.amount != null) amount.value = groupDigits(String(row.amount)); });
   amount.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); amount.blur(); } });
   typeSel.addEventListener('change', () => { retypeRow(row, typeSel.value, settings); renderCats(); onChange(); });
-  catSel.addEventListener('change', () => { setRowCategory(row, catSel.value, settings); });
+  catSel.addEventListener('change', () => onCategory(row, catSel.value));
 
   let cancelBox = null;
   if (row.flags.includes('cancel')) {
@@ -790,7 +791,7 @@ function reviewRow(ctx, row, settings, onChange, onRename) {
     }
     renderCats();
   };
-  return { el, row, sync, renderMembers, renderName };
+  return { el, row, sync, renderMembers, renderName, renderCats };
 }
 
 function renderReview(ctx, root) {
@@ -828,20 +829,18 @@ function renderReview(ctx, root) {
   const onSave = () => {
     if (session.busy) { ctx.toast('남은 사진을 읽는 중이에요. 끝난 뒤 저장하세요'); return; }
     if (document.activeElement) document.activeElement.blur(); // 아이폰은 버튼을 눌러도 입력 칸의 change 가 안 올 수 있다 → 고친 이름을 확정
-    const { items, learn, renames } = rowsToSave(rows);
+    const { items, learn, renames, cats } = rowsToSave(rows);
     if (!items.length) { ctx.toast('저장할 거래를 선택해 주세요'); return; }
-    const before = store.getSettings();
+    const follow = store.getFollowCategory();
+    const [learnNow, learnLater] = splitLearn(follow ? learn : [], renames);
     let res = null;
-    if (!ctx.safely(() => { res = store.saveImported(items, learn, { me, renames }); })) return;
+    if (!ctx.safely(() => { res = store.saveImported(items, learnNow, { me }); })) return;
     const top = Object.entries(res.byMonth).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? 1 : -1))[0][0];
     resetSession();
     session.draft = '';
-    const notice = renameNotice(before, store.getSettings(), renames);
-    const past = askRenamePast(ctx, renames, me, res.ids);
     ctx.state.month = top;
     ctx.setTab('list');
-    if (past === null) return; // 저장소 오류 토스트를 남긴다
-    ctx.toast([`${res.count}건 저장했어요`, past ? `지난 ${past}건도 바꿨어요` : '', notice].filter(Boolean).join(' · '), notice ? { duration: 4500 } : {});
+    finishSave(ctx, { saved: `${res.count}건 저장했어요`, renames, cats: follow ? cats : [], learn: learnLater, me, skip: res.ids });
   };
 
   saveBtn.addEventListener('click', onSave); // Sprint 3 에서 연결이 빠져 있던 버그 수정(Sprint 3.5)
@@ -858,9 +857,16 @@ function renderReview(ctx, root) {
     for (const c of comps) if (changed.has(c.row)) c.renderName();
   };
 
+  const onCategory = (row, id) => {
+    const same = new Set(pickCategory(rows, row, id, settings, store.getFollowCategory()));
+    if (!same.size) return;
+    for (const c of comps) if (same.has(c.row)) c.renderCats();
+    ctx.toast(`이름이 같은 ${same.size}건도 바꿨어요`);
+  };
+
   const list = h('ul', { class: 'review-list' });
   for (const r of rows) {
-    const c = reviewRow(ctx, r, settings, refresh, onRename);
+    const c = reviewRow(ctx, r, settings, refresh, onRename, onCategory);
     comps.push(c);
     list.append(c.el);
   }

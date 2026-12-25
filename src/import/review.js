@@ -109,6 +109,7 @@ export function buildReviewRows(candidates, { settings, existing = [], me }) {
       suggested: sug.category,
       suggestedType: type,
       suggestedBy: sug.source,
+      first: { category: sug.category, type }, // 처음 추천한 값. 지난 내역을 함께 바꿀 때 고치기 전 카테고리로 쓴다
       aiCategory: c.aiCategory || null,
       member: MEMBERS.includes(me) ? me : 'joint',
       fixed: cat ? !!cat.fixedDefault : false,
@@ -173,6 +174,8 @@ export function renameRow(rows, row, settings) {
 export function retypeRow(row, type, settings) {
   row.type = type;
   row.suggestedType = type;
+  row.picked = false; // 카테고리를 다시 고르게 되므로 따라간 표시도 지운다
+  row.followedCat = false;
   applySuggestion(row, settings);
 }
 
@@ -180,6 +183,21 @@ export function setRowCategory(row, id, settings) {
   row.category = id;
   const cat = catInfo(settings, id);
   row.fixed = cat ? !!cat.fixedDefault : false;
+}
+
+/**
+ * 카테고리를 직접 골랐을 때: 이름이 같고 아직 직접 고르지 않은 행도 따라간다(follow). 반환: 따라간 행
+ * 따라간 행을 다시 고치면 그 행만의 예외로 보고 다른 행에 퍼뜨리지 않으며, 규칙으로 배우지도 않는다.
+ */
+export function pickCategory(rows, row, id, settings, follow = true) {
+  setRowCategory(row, id, settings);
+  row.picked = true;
+  const key = renameKey(row.merchant);
+  if (!follow || row.followedCat || !key) return [];
+  const same = rows.filter((r) => r !== row && !r.picked && r.type === row.type && r.category !== id
+    && !r.flags.includes('cancel') && renameKey(r.merchant) === key);
+  for (const r of same) { setRowCategory(r, id, settings); r.followedCat = true; }
+  return same;
 }
 
 /** 상단 요약 { total, selected, expense, income, saving } */
@@ -194,8 +212,9 @@ export function selectionSummary(rows) {
 }
 
 /**
- * 저장 목록 { items, learn, renames }
+ * 저장 목록 { items, learn, renames, cats }
  * items: store.saveImported 입력, learn: 사용자가 추천과 다른 카테고리를 고른 가맹점 → 규칙
+ * cats: [{ original, names, type, from, to }] 카테고리가 처음 추천과 달라진 이름 → 지난 내역도 함께 바꿀지 묻는 데 쓴다
  * renames: [{ original, name, prev }] 사용자가 이름을 바꾼 가맹점(name null = 원래 이름으로 되돌림). 같은 가맹점은 마지막 것
  */
 export function rowsToSave(rows) {
@@ -203,6 +222,7 @@ export function rowsToSave(rows) {
   const learn = [];
   const kept = []; // 이름만 바꾼 행의 카테고리. 직접 고른 카테고리(learn)가 이기도록 뒤에 둔다
   const renames = new Map();
+  const cats = new Map();
   for (const r of rows) {
     if (!r.checked || !canCheck(r)) continue;
     items.push({
@@ -218,10 +238,18 @@ export function rowsToSave(rows) {
     });
     const change = renameChange(r.original, r.shown, r.merchant);
     if (change) renames.set(renameKey(r.original), change);
+    if (r.followedCat && r.picked) continue; // 이 행만의 예외
+    if (r.category !== r.first.category && r.type === r.first.type && renameKey(r.merchant)) {
+      const k = [r.type, renameKey(r.merchant), renameKey(r.original), renameKey(r.shown)].join('\u0000');
+      const from = cats.has(k) ? cats.get(k).from : []; // 같은 이름이어도 행마다 첫 추천이 다를 수 있다
+      cats.set(k, {
+        original: r.original, names: [cleanName(r.merchant), r.shown], type: r.type, from: [...new Set([...from, r.first.category, r.suggested])], to: r.category,
+      });
+    }
     const entry = { merchant: learnName(r), type: r.type, category: r.category };
     const renamed = change ? !!change.name : r.shown !== r.original;
     if (r.category !== r.suggested || r.type !== r.suggestedType) learn.push({ ...entry, exact: renamed });
     else if (change && change.name && r.suggestedBy !== 'etc' && r.category !== ETC_CATEGORY[r.type]) kept.push({ ...entry, exact: true, keep: true });
   }
-  return { items, learn: [...learn, ...kept], renames: [...renames.values()] };
+  return { items, learn: [...learn, ...kept], renames: [...renames.values()], cats: [...cats.values()] };
 }

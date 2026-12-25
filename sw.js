@@ -34,6 +34,7 @@ const SHELL = [
   './src/ui/vaultpanel.js',
   './src/ui/fold.js',
   './src/ui/rename.js',
+  './src/ui/remember.js',
   './src/ui/qrshare.js',
   './src/ui/qrjoin.js',
   './src/qr/payload.js',

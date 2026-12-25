@@ -8,7 +8,8 @@ import {
 import { suggestCategory, ETC_CATEGORY } from '../import/suggest.js';
 import { originalName, renameChange, findRename } from '../import/rename.js';
 import { cleanName, renameKey } from '../import/normalize.js';
-import { originalNote, renameNotice, askRenamePast } from './rename.js';
+import { originalNote } from './rename.js';
+import { finishSave, splitLearn } from './remember.js';
 
 let openSheet = null;
 
@@ -235,18 +236,29 @@ export function openEntry(ctx, { tx = null, month = null, prefill = null } = {})
       }, { me, originalMonth: editing ? month : null });
     });
     if (!ok || !saved) return;
-    const before = store.getSettings();
-    const renames = renamesFrom(saved.memo, before);
-    const learned = learnFrom(saved, renames);
-    const notice = renameNotice(before, store.getSettings(), renames);
+    const follow = store.getFollowCategory();
+    const renames = renamesFrom(saved.memo, store.getSettings());
+    const [learnNow, learnLater] = splitLearn(follow ? learnFrom(saved, renames) : [], renames);
+    try {
+      store.learnRules(learnNow, { me });
+    } catch (e) {
+      console.warn('[entry] 규칙을 저장하지 못했어요', e && e.name); // 거래 저장은 유지
+    }
     const ym = monthOf(saved.date);
     close();
     const where = ym !== ctx.state.month ? `${formatMonthLabel(ym)}에 ` : '';
-    const past = learned ? askRenamePast(ctx, renames, me) : 0;
     ctx.render();
-    if (past === null) return; // 저장소 오류 토스트를 남긴다
-    const parts = [`${where}${editing ? '수정했어요' : '저장했어요'}`, past ? `지난 ${past}건도 바꿨어요` : '', notice];
-    ctx.toast(parts.filter(Boolean).join(' · '), notice ? { duration: 4500 } : {});
+    finishSave(ctx, {
+      saved: `${where}${editing ? '수정했어요' : '저장했어요'}`,
+      renames, cats: follow ? catsFrom(saved, renames) : [], learn: learnLater, me, skip: [saved.id],
+    });
+  }
+
+  /** 카테고리만 고쳤으면 이름이 같은 지난 내역도 바꿀지 물을 대상 */
+  function catsFrom(t, renames) {
+    if (!editing || !t.memo || t.type !== tx.type || t.category === tx.category) return [];
+    const names = renames.length || t.memo === (tx.memo || '').trim() ? [t.memo, tx.memo] : [t.memo]; // 덧붙인 메모는 그 거래만의 것
+    return [{ original, names, type: t.type, from: [tx.category], to: t.category }];
   }
 
   /** 기억할 이름 변경. 고치기 전 메모가 원래 이름이거나 규칙이 붙인 이름일 때만 — 따로 적은 메모는 이름이 아니다 */
@@ -262,12 +274,14 @@ export function openEntry(ctx, { tx = null, month = null, prefill = null } = {})
 
   /**
    * B-014·B-042: 카테고리를 골랐거나 이름을 바꿨으면 원래 이름(직접 입력이면 메모)의 규칙으로 학습.
-   * 실패해도 거래 저장은 유지. 반환: 실패하지 않았는지
+   * 반환: 배울 규칙 목록
    */
   function learnFrom(t, renames) {
-    if (!t.memo) return true;
+    if (!t.memo) return [];
     const merchant = original || t.memo;
     const now = store.getSettings();
+    // 이번만 쓰는 이름이나 따로 적은 메모면 그 거래만의 카테고리로 본다
+    if (original && !renames.length && ![original, findRename(now, original)].includes(t.memo)) return [];
     const renamed = renames.some((r) => r.name);
     const exact = renamed || (!!original && !renames.length && !!findRename(now, original));
     const keep = editing && t.category === tx.category && t.type === tx.type; // 카테고리를 직접 고르지 않음
@@ -275,13 +289,7 @@ export function openEntry(ctx, { tx = null, month = null, prefill = null } = {})
     if (keep ? (renamed || !original) && t.category !== ETC_CATEGORY[t.type] : true) {
       if (renamed || suggestCategory(now, merchant, t.type).category !== t.category) learn.push({ merchant, type: t.type, category: t.category, exact, keep });
     }
-    try {
-      store.learnRules(learn, { me, renames });
-      return true;
-    } catch (e) {
-      console.warn('[entry] 규칙을 저장하지 못했어요', e && e.name);
-      return false;
-    }
+    return learn;
   }
 
   function onDelete() {
