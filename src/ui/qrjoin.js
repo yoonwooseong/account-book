@@ -9,7 +9,7 @@ import { readPhoto } from '../qr/codec.js';
 
 const READ_MSG = {
   none: 'QR 을 찾지 못했어요. QR 전체가 들어오게 가까이에서 다시 찍어 주세요',
-  foreign: '가계부 연결 QR 이 아니에요. 연결된 폰의 설정 → 동기화 → 다른 폰 연결하기에 나오는 QR 을 찍어 주세요',
+  foreign: '가계부 연결 QR 이 아니에요. 연결된 폰의 대시보드 ⚙️ 설정 → 동기화 → 다른 폰 연결하기에 나오는 QR 을 찍어 주세요',
   version: '이 앱이 옛 버전이에요. 앱을 새로고침(업데이트)해 주세요',
   broken: 'QR 내용이 올바르지 않아요. 연결된 폰에서 QR 을 다시 띄워 찍어 주세요',
   photo: '사진을 열지 못했어요. 다시 찍어 주세요',
@@ -45,7 +45,7 @@ export const safariNote = () => (inSafariTab() ? h('p', { class: 'muted small qr
 export function joinBlock(ctx) {
   return [
     h('button', { type: 'button', class: 'btn btn-primary btn-block', 'data-qr-join': '', onclick: () => openJoin(ctx) }, 'QR 로 연결'),
-    safariNote() || h('p', { class: 'muted small qr-hint' }, '연결된 폰의 설정 → 동기화 → 다른 폰 연결하기를 띄우고 찍으세요.'),
+    safariNote() || h('p', { class: 'muted small qr-hint' }, '연결된 폰의 대시보드 ⚙️ 설정 → 동기화 → 다른 폰 연결하기를 띄우고 찍으세요.'),
   ];
 }
 

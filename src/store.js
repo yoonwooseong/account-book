@@ -1,6 +1,7 @@
 // 로컬 저장소 (localStorage). UI 는 localStorage 를 직접 만지지 않고 이 모듈만 사용한다.
 // Sprint 2 에서 sync 모듈이 이 모듈의 읽기/쓰기·merge 함수를 재사용한다.
 import { SCHEMA_VERSION } from './version.js';
+import { checkGoal, netOf, newerGoal, readGoal } from './goal.js';
 import { createDefaultSettings, withAddedCategories, DEFAULT_MEMBERS } from './categories.js';
 import {
   MEMBERS, DEVICE_USERS, MEMBER_NAME_MAX, charCount,
@@ -312,6 +313,55 @@ export function updateMemberNames(names) {
   writeBatch([[KEY_SETTINGS, s], dirtyEntry([[SETTINGS_PATH, [SETTINGS_PENDING_ID]]])]);
   emitLocal();
   return s;
+}
+
+// ---------- 자산 목표 (B-047, settings.goal) ----------
+
+function writeGoal(make, me) {
+  if (!DEVICE_USERS.includes(me)) throw new StoreError('이 기기 사용자를 먼저 선택해 주세요.');
+  const s = getSettings();
+  const now = nowIso();
+  const at = laterThan(s.goal && s.goal.updatedAt, now);
+  s.goal = { ...make(s, at), updatedAt: at, updatedBy: me };
+  s.updatedAt = now;
+  writeBatch([[KEY_SETTINGS, s], dirtyEntry([[SETTINGS_PATH, [SETTINGS_PENDING_ID]]])]);
+  emitLocal();
+}
+
+/** 목표를 새로 만들거나 일부만 고친다. patch: { name, amount, due, assets, loan, at } */
+export function saveGoal(patch, { me } = {}) {
+  writeGoal((s, now) => {
+    const old = readGoal(s);
+    if (!old && !(patch.name && patch.assets)) throw new StoreError('다른 폰에서 목표를 지웠어요. 창을 닫고 새로 정해 주세요.');
+    const next = { ...(old ? s.goal : {}), ...patch };
+    if (patch.name) next.infoAt = now;
+    if (patch.assets) next.assetsAt = now;
+    // 목표를 정한 날 바로잡은 금액은 모은 돈이 아니라 시작 금액으로 본다
+    // 나중에 넣은 대출로 빚이 더 커졌으면 거기서 다시 시작한다. 갚아도 0% 에 머물지 않게
+    const net = netOf(next.assets, next.loan);
+    const keep = old && (!patch.assets || (old.start.at !== next.at && net >= Math.min(0, old.start.net)));
+    next.start = keep ? old.start : { at: next.at, net };
+    const problem = checkGoal(next);
+    if (problem) throw new StoreError(problem);
+    return next;
+  }, me);
+}
+
+/** 상대 폰에서 되살아나지 않게 지웠다는 표시를 남긴다 */
+export function deleteGoal({ me } = {}) {
+  writeGoal(() => ({ deleted: true }), me);
+}
+
+/** 10% 단계를 넘었는지 기기에 기억한다. 처음 보는 목표면 기억만 한다. 반환: 새로 넘었는지 */
+export function passGoalStep(key, step) {
+  const d = getDevice();
+  const seen = isPlainObject(d.goalStep) && d.goalStep.key === key ? d.goalStep.step : null;
+  if (seen !== null && step <= seen) return false;
+  d.goalStep = { key, step };
+  try {
+    writeBatch([[KEY_DEVICE, d]], { allowReadOnly: true });
+  } catch (_) { return false; }
+  return seen !== null;
 }
 
 // ---------- device (기기 전용, 동기화 안 함) ----------
@@ -784,9 +834,18 @@ export function applyBackup(parsed) {
       const next = { ...parsed.settings, schemaVersion: SCHEMA_VERSION };
       const names = mergeRenames(local && local.renames, next.renames); // 지운 규칙이 옛 백업으로 되살아나지 않게
       if (names.length || next.renames) next.renames = names;
+      const goal = newerGoal(local && local.goal, next.goal);
+      if (goal) next.goal = goal;
       entries.push([KEY_SETTINGS, next]);
       changes.push([SETTINGS_PATH, [SETTINGS_PENDING_ID]]);
       settingsUpdated = true;
+    } else {
+      const goal = newerGoal(local.goal, parsed.settings.goal);
+      if (goal && JSON.stringify(goal) !== JSON.stringify(local.goal)) {
+        entries.push([KEY_SETTINGS, { ...local, goal, updatedAt: laterThan(localAt, nowIso()) }]);
+        changes.push([SETTINGS_PATH, [SETTINGS_PENDING_ID]]);
+        settingsUpdated = true;
+      }
     }
   }
   if (entries.length) {
@@ -1154,7 +1213,7 @@ export function markPushed(path, sha, sentText, { encrypted = false } = {}) {
 
 /**
  * 검증된 원격 settings 적용 (파일 단위 LWW, data-schema §6).
- * 단, 학습 규칙(rules)과 거래처 이름(renames)은 어느 쪽을 채택하든 규칙 키 단위로 병합한다(Sprint 3 리뷰 🟡-1).
+ * 단, 학습 규칙(rules)과 거래처 이름(renames)은 어느 쪽을 채택하든 규칙 키 단위로 병합한다(Sprint 3 리뷰 🟡-1). 목표(goal)는 newerGoal 로 합친다.
  * 병합 결과가 원격과 다르면 settings 를 push 대상으로 표시한다.
  * force(이 기기의 첫 연결) 이면 updatedAt 과 상관없이 원격 채택 (Sprint 1 리뷰 🟢-1).
  * 반환 { adopted, needsPush }
@@ -1170,13 +1229,16 @@ export function applyRemoteSettings(remote, sha, { force = false } = {}) {
   const merged = mergeRules(local ? local.rules : [], remoteRules);
   const names = mergeRenames(local && local.renames, remote.renames);
   const namesDiffer = (s) => JSON.stringify(names) !== JSON.stringify(Array.isArray(s.renames) ? s.renames : []);
-  const rulesDiffer = JSON.stringify(merged) !== JSON.stringify(remoteRules) || namesDiffer(remote);
+  const goal = newerGoal(local && local.goal, remote.goal);
+  const goalDiffers = (s) => !!goal && JSON.stringify(goal) !== JSON.stringify(s.goal);
+  const rulesDiffer = JSON.stringify(merged) !== JSON.stringify(remoteRules) || namesDiffer(remote) || goalDiffers(remote);
   const bump = (at) => { const n = nowIso(); return n > at ? n : at; };
   if (force || !local || remoteAt >= localAt) {
     const next = { ...remote, schemaVersion: SCHEMA_VERSION };
     if (rulesDiffer) {
       next.rules = merged;
       if (namesDiffer(remote)) next.renames = names;
+      if (goalDiffers(remote)) next.goal = goal;
       next.updatedAt = bump(remoteAt);
     }
     const same = local && JSON.stringify({ ...local, schemaVersion: SCHEMA_VERSION }) === JSON.stringify(next);
@@ -1191,9 +1253,10 @@ export function applyRemoteSettings(remote, sha, { force = false } = {}) {
   }
   addDirty(d.sync, SETTINGS_PATH, [SETTINGS_PENDING_ID]);
   const localRules = Array.isArray(local.rules) ? local.rules : [];
-  if (JSON.stringify(merged) !== JSON.stringify(localRules) || namesDiffer(local)) {
+  if (JSON.stringify(merged) !== JSON.stringify(localRules) || namesDiffer(local) || goalDiffers(local)) {
     const next = { ...local, rules: merged, updatedAt: bump(localAt) };
     if (namesDiffer(local)) next.renames = names;
+    if (goalDiffers(local)) next.goal = goal;
     writeBatch([[KEY_SETTINGS, next], [KEY_DEVICE, d]]);
     return { adopted: true, needsPush: true };
   }

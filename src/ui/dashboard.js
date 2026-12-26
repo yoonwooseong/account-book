@@ -13,11 +13,11 @@ function card(label, amount, cls, sub) {
   );
 }
 
-function barRow({ icon, label, amount, pct, color }) {
+export function barRow({ icon, label, amount, pct, color, showPct = true }) {
   return h('li', { class: 'bar-row' },
     h('div', { class: 'bar-head' },
       h('span', { class: 'bar-name' }, icon ? h('span', { class: 'bar-icon', 'aria-hidden': 'true' }, icon) : null, label),
-      h('span', { class: 'bar-amount' }, formatWon(amount), h('span', { class: 'bar-pct' }, formatPct(pct))),
+      h('span', { class: 'bar-amount' }, formatWon(amount), showPct ? h('span', { class: 'bar-pct' }, formatPct(pct)) : null),
     ),
     h('div', { class: 'bar-track' },
       h('div', { class: 'bar-fill', style: { width: `${Math.max(0, Math.min(100, pct))}%`, background: color || '' } }),
@@ -25,7 +25,7 @@ function barRow({ icon, label, amount, pct, color }) {
   );
 }
 
-function section(title, ...body) {
+export function section(title, ...body) {
   return h('section', { class: 'panel' }, h('h2', { class: 'panel-title' }, title), ...body);
 }
 
@@ -37,7 +37,8 @@ export function renderDashboard(ctx, root) {
 
   const balanceCls = s.balance < 0 ? 'stat-balance negative' : 'stat-balance';
   root.append(
-    h('header', { class: 'topbar' }, monthPicker(ctx)),
+    h('header', { class: 'topbar topbar-gear' }, monthPicker(ctx),
+      h('button', { type: 'button', class: 'icon-btn gear', 'data-tab': 'settings', 'aria-label': '설정', onclick: () => ctx.setTab('settings') }, '⚙️')),
     syncBadge(ctx),
     vaultBanner(ctx) || joinBanner(ctx) || '',
     h('div', { class: 'stats' },

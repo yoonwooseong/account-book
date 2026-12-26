@@ -161,6 +161,7 @@ merge(local, remote):
 | `budget` | object | §6.2 |
 | `rules` | array | 가맹점→카테고리 학습 규칙 (Sprint 3~). 항목 형식은 §6.4 |
 | `renames` | array (선택) | 거래처 이름 바꾸기 규칙 (0.6.0~). 없으면 `[]` 로 본다. §6.5 |
+| `goal` | object (선택) | 자산 목표 (B-047, v0.9.0~). 형식은 §6.6 |
 | `recurring` | array | 반복 거래 템플릿 (Sprint 3~, 지금은 `[]`) |
 
 ### 6.1 카테고리
@@ -267,6 +268,24 @@ merge(local, remote):
 - 과거 내역 일괄 변경: **글자 그대로** 비교한다(앞뒤 공백 제외). 불러온 거래는 같은 키이고 메모가 아직 원래 이름이거나 직전 규칙의 이름일 때, 직접 입력한 거래는 메모가 원래 이름과 같을 때만. 방금 저장한 묶음은 뺀다. `updatedAt` 은 이전 값 + 1ms 라 상대 폰이 따로 고치거나 지운 내용이 이긴다.
 - 규칙을 만드는 때: 검토 화면에서 이름을 바꿔 저장할 때, 내역 수정에서 고치기 전 메모가 원래 이름이거나 규칙이 붙인 이름일 때. 따로 적은 메모를 고치면 만들지 않는다.
 - **schemaVersion 1 유지**: 모두 선택 필드이고 0.5.0 도 모르는 필드를 보존한다. 올리면 0.5.0 폰의 저장이 멈춘다. `renames` 가 없던 0.5.0 이 settings 를 덮어 올려도, 규칙을 가진 0.6.0 폰이 다음 동기화에서 다시 올린다.
+
+### 6.6 자산 목표 `goal` (Sprint 6, B-047)
+| 필드 | 타입 | 설명 |
+|------|------|------|
+| `name` | string | 1~20자 |
+| `amount` | integer | 목표 금액(1 이상) |
+| `due` | `YYYY-MM` \| null | 목표 달(선택) |
+| `at` | `YYYY-MM-DD` | 자산을 맞춘 날. 이 날짜 **다음 날부터** 오늘까지의 `saving` 거래가 더해진다 |
+| `assets` | object | `saving`·`invest`·`cash`·`home`·`etc` 금액(정수, 0 이상) |
+| `loan` | integer | 대출 잔액. 순자산 = `assets` 합계 − `loan` |
+| `start` | `{ at, net }` | 목표를 정한 날과 그때의 순자산. 음수로 시작했으면 진행률의 0% 지점. 나중에 빚이 더 커지면 그날로 다시 잡는다 |
+| `infoAt`, `assetsAt` | ISO string | 목표 / 자산 금액을 고친 시각. 병합 기준 |
+| `updatedAt`, `updatedBy` | | 병합 기준 |
+| `deleted` | boolean (선택) | 지웠다는 표시. 나머지 필드는 없다 |
+
+- 동기화·백업 가져오기에서 어느 쪽 settings 를 채택하든 `goal` 은 합친다. `name·amount·due` 는 `infoAt`, `assets·loan·at` 은 `assetsAt` 이 늦은 쪽, 나머지는 `updatedAt` 이 늦은 쪽. 한쪽이 지운 표시면 `updatedAt` 이 늦은 쪽 전체.
+- 형식이 틀리면 목표가 없는 것으로 보여 주고 값은 그대로 둔다. 선택 필드라 `schemaVersion` 은 1 그대로이고, 옛 앱은 모르는 필드로 보존한다.
+- 축하 표시를 본 단계는 `device.goalStep`(`{ key, step }`)에 기기별로 둔다(동기화·백업 제외).
 
 ## 7. 기기 전용 상태 (`ab:v1:device`, 동기화 안 함)
 ```json

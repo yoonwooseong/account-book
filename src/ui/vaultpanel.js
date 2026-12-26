@@ -71,7 +71,7 @@ function unlockForm(ctx, d) {
   codeIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); onUnlock(); } });
   return [
     h('p', { class: 'vault-lead' }, '가계부가 잠겨 있어요. 결혼기념일과 코드를 입력하세요'),
-    h('p', { class: 'muted small' }, '코드는 먼저 암호화한 폰의 설정 → 내역 암호화 → 코드 보기에 있어요. 그동안 입력한 내역은 이 기기에 보관돼요.'),
+    h('p', { class: 'muted small' }, '코드는 먼저 암호화한 폰의 대시보드 ⚙️ 설정 → 내역 암호화 → 코드 보기에 있어요. 그동안 입력한 내역은 이 기기에 보관돼요.'),
     dropped ? h('p', { class: 'vault-warn', 'data-vault-dropped': '' }, DROPPED[dropped] || DROPPED.taken) : null,
     d.newCode ? h('p', { class: 'muted small' }, `방금 만든 코드(결혼기념일 ${d.date}). 이 기기에 저장되지 않았으니 적어 두세요.`) : null,
     d.newCode ? codeBox(d.newCode) : null,

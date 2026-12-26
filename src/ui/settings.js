@@ -100,7 +100,9 @@ export function renderSettings(ctx, root) {
   const corruptCount = store.listCorrupt().length;
 
   root.append(
-    h('header', { class: 'topbar' }, h('h1', { class: 'page-title' }, '설정')),
+    h('header', { class: 'topbar' },
+      h('button', { type: 'button', class: 'icon-btn back-btn', 'aria-label': '대시보드로 돌아가기', onclick: () => ctx.setTab('dashboard') }, '‹'),
+      h('h1', { class: 'page-title' }, '설정')),
     h('section', { class: 'panel' },
       h('h2', { class: 'panel-title' }, '이 기기 사용자'),
       h('p', { class: 'muted small' }, '새 거래의 기본 사용자와 입력자 기록에 쓰여요.'),

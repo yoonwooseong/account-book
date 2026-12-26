@@ -4,6 +4,7 @@ import * as sync from './sync.js';
 import { currentMonth } from './model.js';
 import { clear, toast } from './ui/dom.js';
 import { renderDashboard } from './ui/dashboard.js';
+import { renderGoal } from './ui/goal.js';
 import { renderList } from './ui/list.js';
 import { renderSettings, enterSettings, refreshSettingsStatus, vaultNeedsUnlock } from './ui/settings.js';
 import { renderImport, confirmLeaveImport, hasPendingReview, openCamera } from './ui/importview.js';
@@ -20,7 +21,7 @@ const state = {
   filters: { type: 'all', member: 'all' },
 };
 
-const VIEWS = { dashboard: renderDashboard, list: renderList, import: renderImport, settings: renderSettings };
+const VIEWS = { dashboard: renderDashboard, list: renderList, goal: renderGoal, import: renderImport, settings: renderSettings };
 
 const ctx = {
   state,
@@ -115,7 +116,7 @@ let wasLocked = false;
 
 function render() {
   const view = document.getElementById('view');
-  const keep = state.tab === 'settings' && renderedTab === 'settings';
+  const keep = ['settings', 'goal'].includes(state.tab) && renderedTab === state.tab;
   const scrollY = keep ? window.scrollY : 0;
   const focused = keep && document.activeElement.matches('#view summary') ? document.activeElement.parentElement.dataset.fold : null;
   if (keep) capture(view);
@@ -134,7 +135,7 @@ function render() {
     if (el) el.focus({ preventScroll: true });
   }
   for (const btn of document.querySelectorAll('.tabbar [data-tab]')) {
-    const on = btn.dataset.tab === state.tab;
+    const on = btn.dataset.tab === (state.tab === 'settings' ? 'dashboard' : state.tab); // 설정은 대시보드의 톱니로 들어간다
     btn.classList.toggle('active', on);
     if (on) btn.setAttribute('aria-current', 'page');
     else btn.removeAttribute('aria-current');
@@ -146,7 +147,7 @@ function setTab(tab) {
   if (state.tab === 'import' && tab !== 'import' && !confirmLeaveImport()) return false;
   closeEntry();
   if (state.tab !== tab) {
-    if (state.tab === 'settings') resetFolds();
+    if (['settings', 'goal'].includes(state.tab)) resetFolds();
     state.tab = tab;
     if (tab === 'settings') {
       enterSettings(ctx);
@@ -191,7 +192,7 @@ function updateBanner() {
 function bannerLines(res) {
   const lines = [];
   if (res.readOnly) lines.push('새 버전 앱에서 저장한 데이터가 있어요. 앱을 새로고침(업데이트)해 주세요. 그 전까지 저장이 중단됩니다.');
-  if (res.corrupt > 0) lines.push(`손상된 저장 데이터 ${res.corrupt}건을 따로 보관했어요. 설정 → 백업 → 백업 내보내기로 저장해 두세요(원본이 백업에 함께 담겨요).`);
+  if (res.corrupt > 0) lines.push(`손상된 저장 데이터 ${res.corrupt}건을 따로 보관했어요. 대시보드 ⚙️ 설정 → 백업 → 백업 내보내기로 저장해 두세요(원본이 백업에 함께 담겨요).`);
   return lines;
 }
 
@@ -299,7 +300,7 @@ function registerServiceWorker() {
 function boot() {
   const res = store.init();
   if (res.error) toast(res.error.message, { type: 'error', duration: 5000 });
-  else if (res.deviceReset) toast('이 기기 설정이 손상되어 초기화했어요. 동기화를 쓰려면 설정 → 동기화에서 다시 연결해 주세요. 내역을 암호화했다면 결혼기념일과 코드도 다시 입력해야 해요.', { type: 'error', duration: 7000 });
+  else if (res.deviceReset) toast('이 기기 설정이 손상되어 초기화했어요. 동기화를 쓰려면 대시보드 ⚙️ 설정 → 동기화에서 다시 연결해 주세요. 내역을 암호화했다면 결혼기념일과 코드도 다시 입력해야 해요.', { type: 'error', duration: 7000 });
   bannerState.corrupt = res.corrupt;
   updateBanner();
   requestPersist();
