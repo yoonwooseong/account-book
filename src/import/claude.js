@@ -2,6 +2,7 @@
 // - 키는 x-api-key 헤더로 https://api.anthropic.com 요청에만 붙인다. 로그·URL·오류 메시지에 넣지 않는다.
 // - 모델 출력은 신뢰하지 않는다: 스키마로 받은 JSON 도 앱에서 다시 검증하고, 화면에는 textContent 로만 넣는다.
 import { isValidDate, MAX_AMOUNT, TYPES } from '../model.js';
+import { forAi } from '../categories.js';
 import { hasForeign, isFutureDate } from './normalize.js';
 
 export const API_URL = 'https://api.anthropic.com/v1/messages';
@@ -99,7 +100,7 @@ export function buildSchema(categoryIds) {
 }
 
 export function buildPrompt({ today, categories, memberNames = [] }) {
-  const catLines = categories
+  const catLines = forAi(categories)
     .filter((c) => !c.hidden)
     .map((c) => `- ${c.id}: ${c.name} (${c.type === 'income' ? '수입' : c.type === 'saving' ? '저축' : '지출'})`)
     .join('\n');
@@ -134,7 +135,7 @@ export function buildImageRequest({ model, imageBase64, mediaType = 'image/jpeg'
     }],
     output_config: {
       effort: 'low',
-      format: { type: 'json_schema', schema: buildSchema(categories.map((c) => c.id)) },
+      format: { type: 'json_schema', schema: buildSchema(forAi(categories).map((c) => c.id)) },
     },
   };
 }

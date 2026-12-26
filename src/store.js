@@ -1,7 +1,7 @@
 // 로컬 저장소 (localStorage). UI 는 localStorage 를 직접 만지지 않고 이 모듈만 사용한다.
 // Sprint 2 에서 sync 모듈이 이 모듈의 읽기/쓰기·merge 함수를 재사용한다.
 import { SCHEMA_VERSION } from './version.js';
-import { createDefaultSettings, DEFAULT_MEMBERS } from './categories.js';
+import { createDefaultSettings, withAddedCategories, DEFAULT_MEMBERS } from './categories.js';
 import {
   MEMBERS, DEVICE_USERS, MEMBER_NAME_MAX, charCount,
   isValidMonth, monthOf, nowIso, laterThan, validateTransaction, validateSettings, compareForStorage, mergeTransactions,
@@ -292,7 +292,7 @@ export function getSettings() {
   for (const m of MEMBERS) {
     s.members[m] = { ...DEFAULT_MEMBERS[m], ...(s.members[m] || {}) };
   }
-  s.categories = Array.isArray(s.categories) ? s.categories : [];
+  s.categories = withAddedCategories(Array.isArray(s.categories) ? s.categories : []);
   return s;
 }
 

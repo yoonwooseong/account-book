@@ -3,6 +3,7 @@
 // - 지시문·스키마·결과 재검증은 claude.js 의 buildPrompt / buildSchema / toCandidates 를 그대로 쓴다(복사 없음).
 // - 실측(2026-12-21): CORS 허용(ACAO *), 401 에도 ACAO 있음, expose-headers 없음 → retry-after 는 보통 못 읽는다.
 import { buildPrompt, buildSchema, toCandidates, KINDS } from './claude.js';
+import { forAi } from '../categories.js';
 
 export const GROQ_ORIGIN = 'https://api.groq.com';
 export const GROQ_URL = `${GROQ_ORIGIN}/openai/v1/chat/completions`;
@@ -69,7 +70,7 @@ export function buildGroqRequest({ model, imageBase64, mediaType = 'image/jpeg',
     }],
     response_format: {
       type: 'json_schema',
-      json_schema: { name: 'transactions', strict: true, schema: buildSchema(categories.map((c) => c.id)) },
+      json_schema: { name: 'transactions', strict: true, schema: buildSchema(forAi(categories).map((c) => c.id)) },
     },
     max_completion_tokens: MAX_COMPLETION_TOKENS,
   };

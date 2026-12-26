@@ -23,6 +23,7 @@ const EXPENSE = [
   ['telecom', '통신·구독', '📱', true],
   ['insurance', '보험', '🛡️', true],
   ['food', '식비(장보기)', '🛒', false],
+  ['food_personal', '식비(개인)', '🍱', false],
   ['dining', '외식·배달', '🍽️', false],
   ['cafe', '카페·간식', '☕', false],
   ['living', '생활용품', '🧴', false],
@@ -56,6 +57,35 @@ function build(type, rows) {
 export function defaultCategories() {
   return [...build('income', INCOME), ...build('expense', EXPENSE), ...build('saving', SAVING)];
 }
+
+/** 최초 배포 뒤에 추가한 기본 카테고리 [id, 바로 뒤에 놓을 카테고리 id] */
+const ADDED = [['food_personal', 'food']];
+
+/**
+ * 이미 쓰던 설정에 없는 새 기본 카테고리를 채운다. 읽을 때마다 부르므로 옛 버전 폰이 설정을 덮어써도 사라지지 않는다.
+ * 이름을 바꾸거나 숨긴 항목은 id 가 남아 있어 건드리지 않는다.
+ */
+export function withAddedCategories(list) {
+  if (!list.length) return list;
+  const out = list.slice();
+  for (const [id, after] of ADDED) {
+    if (out.some((c) => c && c.id === id)) continue;
+    const def = defaultCategories().find((c) => c.id === id);
+    const i = out.findIndex((c) => c && c.id === after);
+    if (i < 0) { out.push(def); continue; }
+    const order = Number.isFinite(out[i].order) ? out[i].order + 1 : def.order;
+    for (let k = 0; k < out.length; k += 1) {
+      const c = out[k];
+      if (c && c.type === def.type && c.order >= order) out[k] = { ...c, order: c.order + 1 };
+    }
+    out.splice(i + 1, 0, { ...def, order });
+  }
+  return out;
+}
+
+/** 사진만 보고는 알 수 없어 AI 에게 고르게 하지 않는 카테고리(직접 고르면 다음부터 규칙으로 추천) */
+const MANUAL_ONLY = ['food_personal'];
+export const forAi = (list) => list.filter((c) => !MANUAL_ONLY.includes(c.id));
 
 export function createDefaultSettings(nowIso) {
   return {
