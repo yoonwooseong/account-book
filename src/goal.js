@@ -14,6 +14,7 @@ export const ASSETS = [
 const EXTRA_STEPS = [100000, 200000, 300000, 500000, 1000000];
 const MAX_MONTHS = 600; // 50년 넘게 걸리는 예상은 보여 주지 않는다
 
+const monthsFor = (left, per) => (per > 0 ? Math.ceil(left / per) : Infinity);
 const isWon = (n) => Number.isInteger(n) && n >= 0 && n <= MAX_AMOUNT;
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const goalAt = (g) => (isObj(g) && isIsoTime(g.updatedAt) ? g.updatedAt : '');
@@ -106,13 +107,12 @@ export function goalView(goal, transactions, today) {
   // 끝난 달만, 가계부를 쓰기 시작한 달부터 최대 3개월
   const ended = history.slice(2, 5).filter((m) => first && m.ym >= first);
   const avg = ended.length ? Math.floor(ended.reduce((s, m) => s + m.amount, 0) / ended.length) : 0;
-  const monthsFor = (per) => (per > 0 ? Math.ceil(left / per) : Infinity);
-  const months = monthsFor(avg);
+  const months = monthsFor(left, avg);
   const reachable = !done && months <= MAX_MONTHS;
   let boost = null;
   if (reachable) {
     for (const extra of EXTRA_STEPS) {
-      const faster = months - monthsFor(avg + extra);
+      const faster = months - monthsFor(left, avg + extra);
       if (faster > 0) { boost = { extra, faster }; break; }
     }
   }
@@ -136,6 +136,11 @@ export function goalView(goal, transactions, today) {
     history,
     staleDays: daysBetween(goal.at, today),
   };
+}
+
+/** 한 달에 extra 를 더 모으면 빨라지는 개월. 도착 예상이 없으면 0 */
+export function fasterBy(view, extra) {
+  return view.arrive ? monthsFor(view.left, view.avg) - monthsFor(view.left, view.avg + extra) : 0;
 }
 
 /** 6,500만원 · 1억 2,345만원. 만원 미만은 버리고, up 이면 올린다(모아야 할 금액). 정확한 금액은 formatWon */

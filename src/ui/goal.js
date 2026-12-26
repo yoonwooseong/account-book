@@ -1,11 +1,12 @@
 // 목표 탭: 현재 자산과 목표까지 남은 금액 (B-047)
-import { h } from './dom.js';
+import { h, categoryInfo } from './dom.js';
 import { syncBadge } from './syncstatus.js';
-import { foldPanel } from './fold.js';
+import { foldPanel, keepOpen } from './fold.js';
 import { openGoalSheet } from './goalsheet.js';
 import { barRow, section } from './dashboard.js';
 import { formatMonthLabel, formatWon, todayLocal } from '../model.js';
-import { ASSETS, formatShort, goalView, readGoal } from '../goal.js';
+import { findCuts } from '../cut.js';
+import { ASSETS, fasterBy, formatShort, goalView, readGoal } from '../goal.js';
 
 const STALE_DAYS = 31;
 let cheer = null; // 방금 넘은 단계. 앱을 다시 열 때까지 보여 준다
@@ -40,6 +41,26 @@ function lines(v, goal) {
   return out;
 }
 
+/** 줄일 곳 한 줄. 누르면 이유와 다른 후보가 펼쳐진다 */
+function cutLine(found, v, settings) {
+  const effect = (cut) => {
+    const n = fasterBy(v, cut);
+    return n > 0 ? `${n}개월 빨라져요` : `한 달에 ${formatShort(cut)} 더 모을 수 있어요`;
+  };
+  const [top] = found.items;
+  return keepOpen(h('details', { class: 'goal-cut' },
+    h('summary', null, h('span', { class: 'goal-line-icon', 'aria-hidden': 'true' }, '🔍'),
+      h('span', null, `${categoryInfo(settings, top.category).name}, 가장 적게 쓴 달만큼 쓰면 `, b(effect(top.cut)))),
+    h('ul', { class: 'cut-list' },
+      found.items.map((x) => {
+        const c = categoryInfo(settings, x.category);
+        return h('li', null, `${c.icon} ${c.name} 월 ${formatShort(x.avg)} → ${formatShort(x.low)}`,
+          h('span', { class: 'muted' }, [effect(x.cut), x.shop ? `자주 간 곳 ${x.shop.name} ${x.shop.count}번, ${formatShort(x.shop.amount)}` : ''].filter(Boolean).join(' · ')));
+      }),
+      found.subs ? h('li', null, `📱 매달 나가는 통신·구독 ${found.subs.count}건, ${formatShort(found.subs.amount)}`, h('span', { class: 'muted' }, '안 쓰는 것이 있는지 확인해 보세요')) : null),
+    h('p', { class: 'muted small' }, `${found.months.map((m) => `${Number(m.slice(5))}월`).join('·')} 내역 기준. 아낀 돈을 저축해야 목표가 가까워져요.`)), 'goal-cut');
+}
+
 function assetRow(icon, name, amount, note) {
   return h('li', { class: 'asset-row' },
     h('span', null, h('span', { class: 'bar-icon', 'aria-hidden': 'true' }, icon), name),
@@ -60,7 +81,9 @@ export function renderGoal(ctx, root) {
     return;
   }
 
-  const v = goalView(goal, store.getAllTransactions(), todayLocal());
+  const all = store.getAllTransactions();
+  const v = goalView(goal, all, todayLocal());
+  const cuts = v.done ? null : findCuts(all, todayLocal());
   const key = `${goal.start.at}:${goal.amount}`;
   if (store.passGoalStep(key, v.step)) cheer = `${key}:${v.step}`;
   const cheerBox = h('div', { class: 'goal-cheer', role: 'status' });
@@ -78,7 +101,7 @@ export function renderGoal(ctx, root) {
       h('p', { class: 'goal-sub' }, h('strong', null, `${v.pct}%`), h('span', null, `목표 ${formatShort(goal.amount)}`)),
       v.fromStart ? h('p', { class: 'muted small' }, '목표를 정한 날부터의 진행률이에요.') : null),
     cheerBox,
-    h('section', { class: 'panel' }, h('ul', { class: 'goal-lines' }, lines(v, goal))),
+    h('section', { class: 'panel' }, h('ul', { class: 'goal-lines' }, lines(v, goal)), cuts ? cutLine(cuts, v, store.getSettings()) : null),
     foldPanel('goal-assets', goal.loan ? '순자산' : '현재 자산', { text: formatWon(v.net) },
       h('ul', { class: 'asset-list' },
         ASSETS.filter((a) => v.assets[a.id] > 0).map((a) => assetRow(a.icon, a.name, v.assets[a.id], v.added[a.id] ? `내역 +${formatShort(v.added[a.id])}` : '')),

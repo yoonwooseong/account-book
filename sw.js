@@ -24,6 +24,7 @@ const SHELL = [
   './src/vault.js',
   './src/categories.js',
   './src/goal.js',
+  './src/cut.js',
   './src/ui/dom.js',
   './src/ui/dashboard.js',
   './src/ui/list.js',

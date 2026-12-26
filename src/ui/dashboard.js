@@ -3,14 +3,28 @@ import { h, monthPicker } from './dom.js';
 import { syncBadge } from './syncstatus.js';
 import { vaultBanner } from './vaultpanel.js';
 import { joinBanner } from './qrjoin.js';
-import { summarize, formatWon, formatPct, MEMBERS } from '../model.js';
+import { currentMonth, summarize, formatNumber, formatWon, formatPct, MEMBERS } from '../model.js';
 
-function card(label, amount, cls, sub) {
-  return h('div', { class: `stat ${cls}` },
-    h('div', { class: 'stat-label' }, label),
-    h('div', { class: 'stat-value' }, formatWon(amount)),
-    sub ? h('div', { class: 'stat-sub' }, sub) : null,
-  );
+/** 이번 달 요약: 저축·투자를 크게, 수입·지출·잔액은 아래에 나란히 */
+function summary(s, month) {
+  const thisMonth = month === currentMonth();
+  const label = thisMonth ? '이번 달 저축·투자' : `${Number(month.slice(5))}월 저축·투자`;
+  let note = s.savingRate == null ? '' : `저축률 ${formatPct(s.savingRate)}`;
+  if (!s.saving) note = thisMonth ? '아직 기록이 없어요' : '기록이 없어요';
+  const cell = (name, amount, cls) => {
+    const text = formatNumber(amount);
+    return h('div', { class: `sum-cell ${cls}` },
+      h('div', { class: 'stat-label' }, name),
+      h('div', { class: `stat-value${text.length > 13 ? ' longest' : text.length > 10 ? ' long' : ''}` }, text, h('span', { class: 'visually-hidden' }, '원')));
+  };
+  return h('div', { class: 'stats' },
+    h('div', { class: 'sum-hero stat-saving' },
+      h('div', { class: 'sum-head' }, h('span', { class: 'stat-label' }, label), h('span', null, note)),
+      h('div', { class: `stat-value${s.saving >= 1e10 ? ' long' : ''}` }, formatNumber(s.saving), h('span', { class: 'sum-won' }, '원'))),
+    h('div', { class: 'sum-row' },
+      cell('수입', s.income, 'stat-income'),
+      cell('지출', s.expense, 'stat-expense'),
+      cell('잔액', s.balance, s.balance < 0 ? 'stat-balance negative' : 'stat-balance')));
 }
 
 export function barRow({ icon, label, amount, pct, color, showPct = true }) {
@@ -35,18 +49,12 @@ export function renderDashboard(ctx, root) {
   const s = summarize(store.getTransactions(state.month), settings);
   const name = (m) => settings.members[m].name;
 
-  const balanceCls = s.balance < 0 ? 'stat-balance negative' : 'stat-balance';
   root.append(
     h('header', { class: 'topbar topbar-gear' }, monthPicker(ctx),
       h('button', { type: 'button', class: 'icon-btn gear', 'data-tab': 'settings', 'aria-label': '설정', onclick: () => ctx.setTab('settings') }, '⚙️')),
     syncBadge(ctx),
     vaultBanner(ctx) || joinBanner(ctx) || '',
-    h('div', { class: 'stats' },
-      card('수입', s.income, 'stat-income'),
-      card('지출', s.expense, 'stat-expense'),
-      card('저축·투자', s.saving, 'stat-saving', `저축률 ${formatPct(s.savingRate)}`),
-      card('잔액', s.balance, balanceCls, '수입 − 지출 − 저축'),
-    ),
+    summary(s, state.month),
   );
 
   if (s.count === 0) {
